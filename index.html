@@ -1,0 +1,1076 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cook Monitor</title>
+<style>
+  :root {
+    --bg: #15171a; --panel: #1e2125; --line: #2c3036; --text: #e8e6e3; --muted: #8d9399;
+    --raw: #6b7280; --filt: #f59e0b; --amb: #60a5fa; --target: #34d399; --proj: #f59e0b;
+    --done: #34d399; --warn: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; }
+  header { display: flex; align-items: center; gap: 16px; padding: 14px 22px; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 17px; margin: 0; font-weight: 600; }
+  #status { color: var(--muted); font-size: 13px; flex: 1; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; }
+  .seg button { background: none; border: 0; color: var(--muted); padding: 5px 11px; cursor: pointer; font: inherit; }
+  .seg button.on { background: var(--line); color: var(--text); }
+  main { padding: 18px 22px; display: grid; gap: 18px; }
+  .empty { color: var(--muted); padding: 60px 0; text-align: center; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px; }
+  .top { display: grid; grid-template-columns: minmax(200px, 1fr) minmax(240px, 1.3fr) minmax(260px, 1.2fr); gap: 22px; align-items: start; }
+  @media (max-width: 900px) { .top { grid-template-columns: 1fr; } }
+  .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .06em; }
+  .name { font-weight: 600; }
+  .dev { color: var(--muted); font-size: 12px; }
+  .big { font-size: 54px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.05; margin-top: 6px; }
+  .big small { font-size: 22px; color: var(--muted); font-weight: 500; }
+  .sub { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .eta { font-size: 34px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 6px; }
+  .eta.done { color: var(--done); }
+  .eta.stall { color: var(--warn); font-size: 24px; }
+  .pill { display: inline-block; font-size: 11px; padding: 2px 8px; border-radius: 99px; background: var(--line); color: var(--muted); margin-top: 6px; }
+  .controls { display: grid; gap: 10px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  input[type=number] { width: 84px; background: var(--bg); color: var(--text); border: 1px solid var(--line);
+                       border-radius: 7px; padding: 6px 8px; font: inherit; font-variant-numeric: tabular-nums; }
+  select, .btn { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; font: inherit; cursor: pointer; }
+  .btn:hover, select:hover { border-color: var(--muted); }
+  .btn.primary { background: var(--filt); border-color: var(--filt); color: #15171a; font-weight: 600; }
+  .btn:disabled { opacity: .45; cursor: default; }
+  [hidden] { display: none !important; }
+  header { flex-wrap: wrap; }
+  .empty .sub { display: block; margin-top: 8px; max-width: 560px; margin-inline: auto; }
+  canvas { width: 100%; height: 300px; display: block; margin-top: 16px; }
+  .legend { display: flex; gap: 16px; font-size: 12px; color: var(--muted); margin-top: 6px; flex-wrap: wrap; }
+  .legend i { display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
+  .ambients { display: flex; gap: 18px; flex-wrap: wrap; }
+  .ambients .card { padding: 12px 16px; min-width: 180px; }
+  .ambients .big { font-size: 30px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Cook Monitor</h1>
+  <div id="status">Starting…</div>
+  <div class="row" id="localControls" hidden>
+    <button class="btn primary" id="btnConnect">Connect thermometer</button>
+    <button class="btn" id="btnSim">Simulator</button>
+    <button class="btn" id="btnCsv">Download CSV</button>
+    <button class="btn" id="btnNew">New cook</button>
+  </div>
+  <div class="seg" id="unitSeg"><button data-u="F">°F</button><button data-u="C">°C</button></div>
+</header>
+<main id="main"><div class="empty" id="empty">Starting…</div></main>
+
+<script type="module">
+const __engine = (() => {
+// Browser port of kalman.py, predict.py and session.py, plus the simulator.
+// Kept numerically identical to the Python (tests/test_web_parity.py checks it).
+// No DOM access here, so it also runs under Node.
+
+// ---------------------------------------------------------------- Kalman
+
+class KalmanFilter {
+  constructor({q = 0.003, r_std = 0.3, gate_sigma = 5.0, max_rejects = 3} = {}) {
+    Object.assign(this, {q, r_std, gate_sigma, max_rejects});
+    this.reset();
+  }
+  reset() { this.x = null; this.P = null; this.t = null; this.rejects = 0; }
+  _init(t, z) {
+    this.x = [z, 0];
+    this.P = [this.r_std ** 2, 0, 1.5 ** 2]; // [P00, P01, P11]
+    this.t = t; this.rejects = 0;
+  }
+  predictTo(t) {
+    const dt = t - this.t;
+    if (dt <= 0) return;
+    const [p00, p01, p11] = this.P, q = this.q;
+    this.x = [this.x[0] + dt * this.x[1], this.x[1]];
+    this.P = [
+      p00 + 2 * dt * p01 + dt * dt * p11 + q * dt ** 3 / 3,
+      p01 + dt * p11 + q * dt ** 2 / 2,
+      p11 + q * dt,
+    ];
+    this.t = t;
+  }
+  update(t, z) {
+    if (this.x === null) { this._init(t, z); return true; }
+    this.predictTo(t);
+    const R = this.r_std ** 2;
+    const [p00, p01, p11] = this.P;
+    const y = z - this.x[0], S = p00 + R;
+    if (y * y > this.gate_sigma ** 2 * S) {
+      this.rejects += 1;
+      if (this.rejects >= this.max_rejects) { this._init(t, z); return true; }
+      return false;
+    }
+    this.rejects = 0;
+    const k0 = p00 / S, k1 = p01 / S;
+    this.x = [this.x[0] + k0 * y, this.x[1] + k1 * y];
+    // Joseph form, written out for the 2×2 case.
+    this.P = [
+      (1 - k0) ** 2 * p00 + k0 * k0 * R,
+      -k1 * (1 - k0) * p00 + (1 - k0) * p01 + k0 * k1 * R,
+      k1 * k1 * p00 - 2 * k1 * p01 + p11 + k1 * k1 * R,
+    ];
+    return true;
+  }
+  get ready() { return this.x !== null; }
+  get temp() { return this.x[0]; }
+  get rate() { return this.x[1]; }
+  get temp_std() { return Math.sqrt(this.P[0]); }
+  get rate_std() { return Math.sqrt(this.P[2]); }
+}
+
+// ---------------------------------------------------------------- predict
+
+const WINDOW_MIN = 20, MIN_SPAN_MIN = 5, MIN_POINTS = 8, MIN_TEMP_SPREAD = 1.5;
+const MIN_RATE = 0.01, MAX_ETA_MIN = 24 * 60;
+
+const PRED_FIELDS = ["status", "model", "eta_min", "low_min", "high_min", "ambient_est", "k_per_min", "linear_eta_min"];
+function prediction(fields) {
+  const p = {};
+  for (const f of PRED_FIELDS) p[f] = fields[f] ?? null;
+  return p;
+}
+
+const clampEta = v => v == null || !Number.isFinite(v) || v < 0 ? null : Math.min(v, MAX_ETA_MIN);
+
+function newtonEta(temp, target, ambient, k) {
+  if (k <= 0 || ambient <= target || ambient <= temp) return null;
+  return Math.log((ambient - temp) / (ambient - target)) / k;
+}
+
+function kBounds(k, kSe, rate, rateStd) {
+  const rel = rate > 0 ? Math.min(2 * rateStd / rate, 0.9) : 0.9;
+  const lo = Math.min(k - 2 * kSe, k * (1 - rel));
+  const hi = Math.max(k + 2 * kSe, k * (1 + rel));
+  return [Math.max(lo, 1e-6), hi];
+}
+
+/** Same contract as predict.predict: times (min), temps (°C), rates (°C/min). */
+function predict(times, temps, rates, rateStd, target, ambient = null) {
+  const n = times.length;
+  if (n === 0) return prediction({status: "waiting"});
+  const temp = temps[n - 1], rate = rates[n - 1];
+  if (temp >= target) return prediction({status: "done", eta_min: 0});
+
+  let lin = null, linLo = null, linHi = null;
+  if (rate > MIN_RATE) {
+    const gap = target - temp;
+    lin = gap / rate;
+    linLo = gap / (rate + 2 * rateStd);
+    linHi = rate - 2 * rateStd > MIN_RATE ? gap / (rate - 2 * rateStd) : null;
+  }
+
+  const tNow = times[n - 1];
+  let recentN = 0, recentMax = -Infinity;
+  for (let i = n - 1; i >= 0 && times[i] >= tNow - 180; i--) { recentN++; recentMax = Math.max(recentMax, rates[i]); }
+  if (temp >= 60 && temp <= 82 && Math.abs(rate) < 0.03 && recentN > MIN_POINTS && recentMax > 0.15)
+    return prediction({status: "stalled", linear_eta_min: clampEta(lin)});
+
+  if (rate <= MIN_RATE) return prediction({status: "not_rising"});
+
+  let start = n;
+  while (start > 0 && times[start - 1] >= tNow - WINDOW_MIN) start--;
+  const tw = times.slice(start), Tw = temps.slice(start), rw = rates.slice(start);
+  const m = tw.length;
+  const enough = m >= MIN_POINTS && tw[m - 1] - tw[0] >= MIN_SPAN_MIN
+    && Math.max(...Tw) - Math.min(...Tw) >= MIN_TEMP_SPREAD;
+
+  const rising = (model, ta, k, kSe) => {
+    const eta = newtonEta(temp, target, ta, k);
+    if (eta == null) return null;
+    const [kLo, kHi] = kBounds(k, kSe, rate, rateStd);
+    return prediction({
+      status: "rising", model,
+      eta_min: clampEta(eta),
+      low_min: clampEta(newtonEta(temp, target, ta, kHi)),
+      high_min: clampEta(newtonEta(temp, target, ta, kLo)),
+      ambient_est: ta, k_per_min: k, linear_eta_min: clampEta(lin),
+    });
+  };
+
+  // 1. Newton with a known ambient.
+  if (ambient != null && ambient > target + 1 && enough) {
+    const d = [], r = [];
+    for (let i = 0; i < m; i++) if (ambient - Tw[i] > 0.5) { d.push(ambient - Tw[i]); r.push(rw[i]); }
+    if (d.length >= MIN_POINTS) {
+      let dd = 0, dr = 0;
+      for (let i = 0; i < d.length; i++) { dd += d[i] * d[i]; dr += d[i] * r[i]; }
+      const k = dr / dd;
+      let ss = 0;
+      for (let i = 0; i < d.length; i++) ss += (r[i] - k * d[i]) ** 2;
+      const kSe = Math.sqrt(ss / Math.max(d.length - 1, 1) / dd);
+      const p = rising("newton-ambient", ambient, k, kSe);
+      if (p) return p;
+    }
+  }
+
+  // 2. Newton, fitting the asymptote: rate = a - k*T.
+  if (enough) {
+    let sT = 0, sTT = 0, sR = 0, sTR = 0;
+    for (let i = 0; i < m; i++) { sT += Tw[i]; sTT += Tw[i] * Tw[i]; sR += rw[i]; sTR += Tw[i] * rw[i]; }
+    // Normal equations for columns [1, -T].
+    const det = m * sTT - sT * sT;
+    if (det > 0) {
+      const a = (sTT * sR - sT * sTR) / det;
+      const k = (sT * sR - m * sTR) / det;
+      if (k > 1e-4) {
+        const ta = a / k;
+        let ss = 0;
+        for (let i = 0; i < m; i++) ss += (rw[i] - (a - k * Tw[i])) ** 2;
+        const kSe = Math.sqrt(Math.max(m / det * (ss / Math.max(m - 2, 1)), 0));
+        if (k > 2 * kSe && target + 1 < ta && ta < 400) {
+          const p = rising("newton-fit", ta, k, kSe);
+          if (p) return p;
+        }
+      }
+    }
+  }
+
+  return prediction({
+    status: "rising", model: "linear",
+    eta_min: clampEta(lin), low_min: clampEta(linLo), high_min: clampEta(linHi),
+    linear_eta_min: clampEta(lin),
+  });
+}
+
+// ---------------------------------------------------------------- session
+
+const isAmbientKey = key => key.includes("ambient");
+const round = (v, d) => { const f = 10 ** d; return Math.round(v * f) / f; };
+
+class ProbeTrack {
+  constructor(pid, device, key, name, t0) {
+    Object.assign(this, {pid, device, key, name, t0});
+    this.is_ambient = isAmbientKey(key);
+    this.kf = new KalmanFilter({q: this.is_ambient ? 0.002 : 0.003});
+    this.target_c = null;
+    this.ambient_fixed_c = null;
+    this.ts = []; this.raw = []; this.filt = []; this.rate = []; this.tmin = [];
+    this.prediction = prediction({status: "waiting"});
+  }
+  add(r) {
+    this.kf.r_std = Math.sqrt(0.25 ** 2 + r.resolution ** 2 / 12);
+    const tMin = (r.ts - this.t0) / 60;
+    this.kf.update(tMin, r.value_c);
+    this.ts.push(r.ts); this.raw.push(r.value_c); this.tmin.push(tMin);
+    this.filt.push(this.kf.temp); this.rate.push(this.kf.rate);
+    return this.point(this.ts.length - 1);
+  }
+  point(i) {
+    return {ts: this.ts[i], raw: this.raw[i], filt: round(this.filt[i], 3), rate: round(this.rate[i], 4)};
+  }
+  updatePrediction(ambientC) {
+    if (this.is_ambient || this.target_c == null || !this.kf.ready) {
+      this.prediction = prediction({status: "waiting"});
+      return this.prediction;
+    }
+    const amb = this.ambient_fixed_c != null ? this.ambient_fixed_c : ambientC;
+    this.prediction = predict(this.tmin, this.filt, this.rate, this.kf.rate_std, this.target_c, amb);
+    return this.prediction;
+  }
+  summary() {
+    const p = this.prediction, ready = this.kf.ready, last = this.ts.length - 1;
+    return {
+      id: this.pid, device: this.device, key: this.key, name: this.name, is_ambient: this.is_ambient,
+      target_c: this.target_c, ambient_fixed_c: this.ambient_fixed_c,
+      temp_c: ready ? round(this.kf.temp, 2) : null,
+      temp_std: ready ? round(this.kf.temp_std, 3) : null,
+      rate_c_per_min: ready ? round(this.kf.rate, 4) : null,
+      rate_std: ready ? round(this.kf.rate_std, 4) : null,
+      last_raw: last >= 0 ? this.raw[last] : null,
+      last_ts: last >= 0 ? this.ts[last] : null,
+      prediction: {...p},
+      eta_clock: p.eta_min != null && last >= 0 ? this.ts[last] + p.eta_min * 60 : null,
+    };
+  }
+}
+
+class Session {
+  constructor({defaultTargetC = null, t0 = Date.now() / 1000} = {}) {
+    this.t0 = t0;
+    this.probes = new Map();
+    this.default_target_c = defaultTargetC;
+    this.status = "starting";
+  }
+  ambientTrackFor(track) {
+    const same = [...this.probes.values()].filter(p => p.is_ambient && p.device === track.device);
+    const suffix = track.key.split("_").pop();
+    if (/^\d+$/.test(suffix)) {
+      const m = same.find(p => p.key === `temperature_ambient_${suffix}`);
+      if (m) return m;
+    }
+    return same.find(p => !/^\d+$/.test(p.key.split("_").pop())) ?? null;
+  }
+  ambientFor(track) {
+    const p = this.ambientTrackFor(track);
+    return p && p.kf.ready ? p.kf.temp : null;
+  }
+  /** Add a reading; returns [track, point]. Pass {predict:false} while replaying. */
+  add(r, {predict: doPredict = true} = {}) {
+    const pid = `${r.device}/${r.key}`;
+    let track = this.probes.get(pid);
+    if (!track) {
+      track = new ProbeTrack(pid, r.device, r.key, r.name, this.t0);
+      if (!track.is_ambient) track.target_c = this.default_target_c;
+      this.probes.set(pid, track);
+    }
+    const pt = track.add(r);
+    if (doPredict) this.repredict(r.device);
+    return [track, pt];
+  }
+  repredict(device = null) {
+    for (const p of this.probes.values())
+      if (device == null || p.device === device) p.updatePrediction(this.ambientFor(p));
+  }
+  setProbe({id, target_c = null, ambient_fixed_c = null, clear_ambient = false}) {
+    const p = this.probes.get(id);
+    if (!p) return null;
+    if (target_c != null) p.target_c = target_c;
+    if (clear_ambient) p.ambient_fixed_c = null;
+    else if (ambient_fixed_c != null) p.ambient_fixed_c = ambient_fixed_c;
+    p.updatePrediction(this.ambientFor(p));
+    return p;
+  }
+  snapshot(withHistory = true) {
+    const probes = [];
+    for (const p of this.probes.values()) {
+      const s = p.summary();
+      if (withHistory) s.history = p.ts.map((_, i) => p.point(i));
+      probes.push(s);
+    }
+    return {status: this.status, t0: this.t0, probes};
+  }
+  /** Same columns as the Python app's CSV log. */
+  csv() {
+    const rows = [];
+    for (const p of this.probes.values())
+      for (let i = 0; i < p.ts.length; i++) rows.push([p.ts[i], p.device, p.key, p.raw[i], p.filt[i], p.rate[i]]);
+    rows.sort((a, b) => a[0] - b[0]);
+    const pad = n => String(n).padStart(2, "0");
+    const iso = ts => { const d = new Date(ts * 1000);
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; };
+    const q = s => /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    const out = ["iso_time,epoch,device,probe,raw_c,filtered_c,rate_c_per_min"];
+    for (const [ts, dev, key, raw, filt, rate] of rows)
+      out.push([iso(ts), ts.toFixed(2), q(dev), key, raw, round(filt, 3), round(rate, 4)].join(","));
+    return out.join("\n") + "\n";
+  }
+}
+
+// ---------------------------------------------------------------- simulator
+
+function mulberry32(seed) {
+  return () => {
+    seed |= 0; seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Same roast as the Python SimulatedSource: Newton heating, noise, rare glitches. */
+class Simulator {
+  constructor({intervalS = 5, startC = 5, ovenC = 165, k = 0.006, resolution = 0.1, seed = 1} = {}) {
+    Object.assign(this, {intervalS, startC, ovenC, k, resolution});
+    this.rand = mulberry32(seed);
+    this.n = 0;
+    this.t0 = Date.now() / 1000;
+  }
+  gauss(sd) { // Box–Muller
+    const u = 1 - this.rand(), v = this.rand();
+    return sd * Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+  }
+  /** Readings for the next simulated sample. */
+  next() {
+    const ts = this.t0 + this.n * this.intervalS, minutes = this.n * this.intervalS / 60;
+    let food = this.ovenC - (this.ovenC - this.startC) * Math.exp(-this.k * minutes) + this.gauss(0.25);
+    if (this.rand() < 0.004) food += this.rand() < 0.5 ? -25 : 30;
+    const amb = this.ovenC + 4 * Math.sin(minutes / 6) + this.gauss(1.0);
+    const q = this.resolution, snap = v => round(Math.round(v / q) * q, 3);
+    this.n++;
+    return [
+      {device: "Simulator", key: "temperature_probe_1", name: "Food Probe", value_c: snap(food), ts, resolution: q},
+      {device: "Simulator", key: "temperature_ambient", name: "Ambient", value_c: snap(amb), ts, resolution: q},
+    ];
+  }
+}
+
+return {KalmanFilter, prediction, predict, isAmbientKey, ProbeTrack, Session, Simulator};
+})();
+const __int14 = (() => {
+// INKBIRD INT-14-BW over Web Bluetooth. Browser port of int14.py (same
+// protocol, same read-only behaviour: it authenticates and reads, never writes
+// settings). Protocol notes and credits are in src/cooking/int14.py.
+
+const SERVICE = 0xff00;
+const LIVE_UUID = "0000ff01-0000-1000-8000-00805f9b34fb";
+const WRITE_UUID = "0000ff02-0000-1000-8000-00805f9b34fb";
+const STATE_UUID = "0000ff03-0000-1000-8000-00805f9b34fb";
+const AUTH_CHALLENGE_REQUEST = new Uint8Array([0x01, 0xfb]);
+const SENTINELS = new Set([32766, 32767, 32768]);
+const LIVE_FRAME_LEN = 18, PROBES = 4;
+
+const NAME_PREFIXES = ["INT-14-BW", "ING14"];
+const matches = name => {
+  const n = (name || "").toLowerCase();
+  return n.startsWith("int-14-bw") || n.startsWith("ing14");
+};
+
+// ---------------------------------------------------------------- auth
+
+function crc8(data, poly, init) {
+  let crc = init;
+  for (const v of data) {
+    crc ^= v & 0xff;
+    for (let i = 0; i < 8; i++) crc = crc & 0x80 ? ((crc << 1) ^ poly) & 0xff : (crc << 1) & 0xff;
+  }
+  return crc;
+}
+
+function buildAuthResponse(challenge, nowMs = Date.now()) {
+  if (challenge.length !== 6) throw new Error("INT-14 auth challenge must be exactly 6 bytes");
+  const seconds = Math.floor(nowMs / 1000), millis = nowMs % 1000;
+  const body = [millis & 0xff, (millis >> 8) & 0xff,
+    seconds & 0xff, (seconds >>> 8) & 0xff, (seconds >>> 16) & 0xff, (seconds >>> 24) & 0xff];
+  const inner = crc8(body, 0xd5, 0x00);          // CRC-8/DVB-S2
+  const chal = crc8([...challenge], 0x9b, 0xff);  // CRC-8/CDMA2000
+  body.push(crc8([...body, inner, chal], 0xd5, 0x00));
+  return new Uint8Array([body.length + 1, 0xfc, ...body]);
+}
+
+const authChallenge = raw =>
+  raw.length >= 8 && raw[0] === 0x07 && raw[1] === 0xfb ? raw.slice(2, 8) : null;
+const authAck = raw =>
+  raw.length >= 3 && raw[0] === 0x02 && raw[1] === 0xfc ? raw[2] === 0 : null;
+
+// ---------------------------------------------------------------- decoding
+
+function parseLive(raw) {
+  if (raw.length !== LIVE_FRAME_LEN) return null;
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength), out = {};
+  for (let i = 0; i < PROBES; i++) {
+    const internal = dv.getInt16(i * 4, true), ambient = dv.getInt16(i * 4 + 2, true);
+    if (!SENTINELS.has(Math.abs(internal))) out[`temperature_probe_${i + 1}`] = internal / 10;
+    if (!SENTINELS.has(Math.abs(ambient))) out[`temperature_ambient_${i + 1}`] = ambient / 10;
+  }
+  return out;
+}
+
+function frames(payload) {
+  const out = [];
+  let pos = 0;
+  while (pos < payload.length) {
+    const size = payload[pos++];
+    if (size === 0 || pos + size > payload.length) return [];
+    out.push(payload.slice(pos, pos + size));
+    pos += size;
+  }
+  return out;
+}
+
+function parseAny(senderUuid, raw) {
+  if (senderUuid.includes("ff01")) return parseLive(raw);
+  for (const f of frames(raw))
+    if (f.length && f[0] === 0x0a && f.length - 1 === LIVE_FRAME_LEN) return parseLive(f.slice(1));
+  return null;
+}
+
+const sensorName = key => {
+  const n = key.split("_").pop();
+  return key.includes("ambient") ? `Probe ${n} ambient` : `Probe ${n}`;
+};
+
+// ---------------------------------------------------------------- connection
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const hex = b => [...b].map(x => x.toString(16).padStart(2, "0")).join("");
+
+/** Holds an authenticated GATT connection to one station and keeps `latest` current. */
+class Int14Web {
+  model = "INT-14-BW";
+
+  constructor(device, onStatus, {log = console} = {}) {
+    this.device = device;
+    this.onStatus = onStatus;
+    this.log = log;
+    this.label = `${device.name || "INT-14-BW"} ${device.id.slice(-5)}`;
+    this.latest = new Map(); // key -> {name, value_c, ts}
+    this.stopped = false;
+    this.chars = {};
+    this._queue = Promise.resolve();
+    this._ack = null;
+    this._unknown = new Set();
+    device.addEventListener("gattserverdisconnected", () => this._onDisconnect());
+  }
+
+  // Web Bluetooth rejects overlapping GATT operations, so serialise them.
+  _op(fn) {
+    const p = this._queue.then(fn, fn);
+    this._queue = p.catch(() => {});
+    return p;
+  }
+
+  _apply(temps) {
+    const now = Date.now() / 1000;
+    for (const [key, c] of Object.entries(temps)) this.latest.set(key, {name: sensorName(key), value_c: c, ts: now});
+  }
+
+  _notify(uuid, raw) {
+    const challenge = authChallenge(raw);
+    if (challenge) { this._write(buildAuthResponse(challenge)); return; }
+    const ok = authAck(raw);
+    if (ok !== null) { this._ack?.(ok); return; }
+    const temps = parseAny(uuid, raw);
+    if (temps) this._apply(temps);
+    else if (!this._unknown.has(raw.length)) {
+      this._unknown.add(raw.length);
+      this.log.debug?.(`INT-14 unparsed ${uuid.slice(4, 8)} (${raw.length} bytes): ${hex(raw)}`);
+    }
+  }
+
+  async _write(payload) {
+    const c = this.chars[WRITE_UUID];
+    if (!c) return false;
+    return this._op(async () => {
+      try { await c.writeValueWithResponse(payload); return true; } catch {}
+      try { await c.writeValueWithoutResponse(payload); return true; }
+      catch (e) { this.log.warn(`INT-14 write failed: ${e}`); return false; }
+    });
+  }
+
+  async _readLive() {
+    const c = this.chars[LIVE_UUID];
+    if (!c || !c.properties.read) return;
+    try {
+      const v = await this._op(() => c.readValue());
+      this._notify(LIVE_UUID, new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+    } catch (e) { this.log.debug?.(`INT-14 FF01 read failed: ${e}`); }
+  }
+
+  async connect() {
+    this.onStatus(`Connecting to ${this.label}…`);
+    const server = await this.device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE);
+    this.chars = {};
+    for (const uuid of [LIVE_UUID, WRITE_UUID, STATE_UUID]) {
+      try {
+        const c = await service.getCharacteristic(uuid);
+        this.chars[uuid] = c;
+        if (c.properties.notify || c.properties.indicate) {
+          c.addEventListener("characteristicvaluechanged", e => {
+            const v = e.target.value;
+            this._notify(uuid, new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)));
+          });
+          await this._op(() => c.startNotifications());
+        }
+      } catch (e) { this.log.debug?.(`INT-14 ${uuid.slice(4, 8)} unavailable: ${e}`); }
+    }
+    const acked = new Promise(res => {
+      this._ack = res;
+      setTimeout(() => res(null), 5000);
+    });
+    await this._write(AUTH_CHALLENGE_REQUEST);
+    const ok = await acked;
+    this._ack = null;
+    if (ok) { this.log.info("INT-14 authenticated"); this.onStatus(`Connected to ${this.label}`); }
+    else {
+      this.log.warn(`INT-14 auth ${ok === false ? "rejected" : "timed out"}`);
+      this.onStatus(`Connected to ${this.label} (auth not confirmed)`);
+    }
+    await this._readLive();
+  }
+
+  /** Keep reading FF01 as a safety net; notifications usually arrive first. */
+  async run(intervalS) {
+    this.stopped = false;
+    await this._connectWithRetry();
+    while (!this.stopped) {
+      await sleep(intervalS * 1000);
+      if (this.device.gatt.connected) await this._readLive();
+    }
+  }
+
+  async _connectWithRetry() {
+    for (let attempt = 0; !this.stopped; attempt++) {
+      try { await this.connect(); return; }
+      catch (e) {
+        this.log.warn(`INT-14 connect failed: ${e}`);
+        this.onStatus(`Lost ${this.label}, retrying…`);
+        await sleep(Math.min(3000 * (attempt + 1), 15000));
+      }
+    }
+  }
+
+  _onDisconnect() {
+    if (this.stopped || this._reconnecting) return;
+    this._reconnecting = true;
+    this.onStatus(`${this.label} disconnected, reconnecting…`);
+    sleep(3000).then(() => this._connectWithRetry()).finally(() => { this._reconnecting = false; });
+  }
+
+  stop() {
+    this.stopped = true;
+    try { this.device.gatt.disconnect(); } catch {}
+  }
+}
+
+return {SERVICE, LIVE_UUID, WRITE_UUID, STATE_UUID, NAME_PREFIXES, matches, buildAuthResponse, authChallenge, authAck, parseLive, parseAny, sensorName, Int14Web};
+})();
+const {Session, Simulator} = __engine;
+const {Int14Web, NAME_PREFIXES, SERVICE} = __int14;
+const PRESETS = [ // USDA-style pull temps, °F
+  ["Beef rare", 125], ["Beef med-rare", 135], ["Beef medium", 145], ["Pork chop/loin", 145],
+  ["Fish", 145], ["Ground meat", 160], ["Chicken/turkey", 165], ["Pork shoulder (pull)", 203], ["Brisket", 203],
+];
+const params = new URLSearchParams(location.search);
+// localStorage can be missing or throw (sandboxed frames, data: URLs, some
+// privacy modes). Fall back to not saving rather than failing to start.
+const ls = (() => {
+  let s = null;
+  try { s = window.localStorage; s.getItem("probe"); } catch { s = null; }
+  return {
+    ok: !!s,
+    get: k => { try { return s ? s.getItem(k) : null; } catch { return null; } },
+    set: (k, v) => { try { s?.setItem(k, v); return !!s; } catch { return false; } },
+    del: k => { try { s?.removeItem(k); } catch {} },
+  };
+})();
+let unit = ls.get("unit") || params.get("unit") || "F";
+const probes = new Map();   // id -> {summary, history:[]}
+let chimed = new Set();
+
+const toU = c => c == null ? null : unit === "F" ? c * 9 / 5 + 32 : c;
+const fromU = v => unit === "F" ? (v - 32) * 5 / 9 : v;
+const rateU = c => c == null ? null : unit === "F" ? c * 9 / 5 : c;
+const fmt = (v, d = 1) => v == null ? "–" : v.toFixed(d);
+const fmtDur = m => { if (m == null) return "–"; m = Math.round(m);
+  return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")} min`; };
+const fmtClock = ts => new Date(ts * 1000).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+
+function setUnit(u) {
+  unit = u; ls.set("unit", u);
+  document.querySelectorAll("#unitSeg button").forEach(b => b.classList.toggle("on", b.dataset.u === u));
+  rebuild();
+}
+document.querySelectorAll("#unitSeg button").forEach(b => b.onclick = () => setUnit(b.dataset.u));
+
+// In server mode this goes to the Python app; in browser mode to the local session.
+let post = async () => {};
+
+function chime() {
+  try {
+    const ctx = new AudioContext();
+    [0, 0.25, 0.5].forEach((t, i) => {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.frequency.value = [880, 1175, 1568][i]; o.connect(g); g.connect(ctx.destination);
+      g.gain.setValueAtTime(0.25, ctx.currentTime + t); g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + t + 0.6);
+      o.start(ctx.currentTime + t); o.stop(ctx.currentTime + t + 0.6);
+    });
+  } catch (e) {}
+}
+function notifyDone(s) {
+  if (chimed.has(s.id)) return; chimed.add(s.id); chime();
+  if (window.Notification?.permission === "granted") new Notification(`${s.name} is done`, {body: `${fmt(toU(s.temp_c))}°${unit}`});
+}
+
+// ---------- rendering ----------
+function rebuild() {
+  const main = document.getElementById("main");
+  const food = [...probes.values()].filter(p => !p.summary.is_ambient);
+  const amb = [...probes.values()].filter(p => p.summary.is_ambient);
+  document.getElementById("empty")?.remove();
+  main.innerHTML = probes.size ? "" : `<div class="empty">${emptyText()}</div>`;
+  if (amb.length) {
+    const wrap = document.createElement("div"); wrap.className = "ambients"; wrap.id = "ambients";
+    main.appendChild(wrap);
+  }
+  for (const p of food) main.appendChild(makeCard(p.summary));
+  for (const p of probes.values()) render(p.summary.id);
+}
+
+function makeCard(s) {
+  const el = document.createElement("div");
+  el.className = "card"; el.id = "card-" + s.id;
+  const opts = PRESETS.map(([n, f]) => `<option value="${f}">${esc(n)} · ${unit === "F" ? f : Math.round((f - 32) * 5 / 9)}°</option>`).join("");
+  el.innerHTML = `
+    <div class="top">
+      <div>
+        <div class="name">${esc(s.name)}</div><div class="dev">${esc(s.device)}</div>
+        <div class="big" data-f="temp">–</div>
+        <div class="sub" data-f="detail"></div>
+      </div>
+      <div>
+        <div class="label">Done at</div>
+        <div class="eta" data-f="eta">–</div>
+        <div class="sub" data-f="etasub"></div>
+        <div class="pill" data-f="model"></div>
+      </div>
+      <div class="controls">
+        <div class="row"><span class="label" style="width:92px">Target</span>
+          <input type="number" step="1" data-f="target"><span>°${unit}</span>
+          <select data-f="preset"><option value="">Presets…</option>${opts}</select></div>
+        <div class="row"><span class="label" style="width:92px">Oven / bath</span>
+          <input type="number" step="1" data-f="ambient" placeholder="auto"><span>°${unit}</span>
+          <button class="btn" data-f="clearamb">Auto</button></div>
+        <div class="sub">Oven or bath temperature helps the forecast. Leave it on auto to use an ambient probe or a curve fit.</div>
+      </div>
+    </div>
+    <canvas></canvas>
+    <div class="legend"><span><i style="background:var(--raw)"></i>Raw</span><span><i style="background:var(--filt)"></i>Kalman</span>
+      <span><i style="background:var(--target)"></i>Target</span><span><i style="background:var(--proj);opacity:.5"></i>Forecast</span>
+      <span><i style="background:var(--amb)"></i>Ambient</span></div>`;
+  const q = f => el.querySelector(`[data-f=${f}]`);
+  q("target").onchange = e => e.target.value && post({id: s.id, target_c: fromU(+e.target.value)});
+  q("preset").onchange = e => { if (!e.target.value) return; const f = +e.target.value;
+    post({id: s.id, target_c: (f - 32) * 5 / 9}); e.target.value = ""; chimed.delete(s.id); };
+  q("ambient").onchange = e => e.target.value ? post({id: s.id, ambient_fixed_c: fromU(+e.target.value)}) : post({id: s.id, clear_ambient: true});
+  q("clearamb").onclick = () => post({id: s.id, clear_ambient: true});
+  if (window.Notification && Notification.permission === "default") el.addEventListener("click", () => Notification.requestPermission(), {once: true});
+  return el;
+}
+
+function render(id) {
+  const p = probes.get(id); if (!p) return;
+  const s = p.summary;
+  if (s.is_ambient) {
+    const wrap = document.getElementById("ambients"); if (!wrap) return rebuild();
+    let el = document.getElementById("card-" + id);
+    if (!el) { el = document.createElement("div"); el.className = "card"; el.id = "card-" + id; wrap.appendChild(el); }
+    el.innerHTML = `<div class="label">${esc(s.name)}</div><div class="big">${fmt(toU(s.temp_c), 0)}<small>°${unit}</small></div>
+      <div class="sub">${esc(s.device)}</div>`;
+    return;
+  }
+  const el = document.getElementById("card-" + id); if (!el) return rebuild();
+  const q = f => el.querySelector(`[data-f=${f}]`);
+  const pr = s.prediction;
+  q("temp").innerHTML = `${fmt(toU(s.temp_c))}<small>°${unit}</small>`;
+  const r = rateU(s.rate_c_per_min);
+  q("detail").textContent = `raw ${fmt(toU(s.last_raw))}° · ${r == null ? "–" : (r >= 0 ? "+" : "") + fmt(r * 60, 1)}°/hr ± ${fmt(rateU(s.rate_std) * 60, 1)}`;
+  const tIn = q("target"), aIn = q("ambient");
+  if (document.activeElement !== tIn) tIn.value = s.target_c == null ? "" : Math.round(toU(s.target_c));
+  if (document.activeElement !== aIn) aIn.value = s.ambient_fixed_c == null ? "" : Math.round(toU(s.ambient_fixed_c));
+  const eta = q("eta"), sub = q("etasub");
+  eta.className = "eta";
+  if (s.target_c == null) { eta.textContent = "Set a target"; sub.textContent = ""; }
+  else if (pr.status === "done") { eta.textContent = "Done"; eta.classList.add("done"); sub.textContent = `Reached ${fmt(toU(s.target_c), 0)}°`; notifyDone(s); }
+  else if (pr.status === "stalled") { eta.textContent = "Stalled"; eta.classList.add("stall");
+    sub.textContent = "Holding steady, which is normal for big BBQ cuts. Wrapping speeds it up."; }
+  else if (pr.status === "not_rising") { eta.textContent = "Not rising"; sub.textContent = "No forecast until the temperature climbs."; }
+  else if (pr.status === "waiting" || pr.eta_min == null) { eta.textContent = "Learning…"; sub.textContent = "Needs a few minutes of data."; }
+  else {
+    eta.textContent = fmtClock(s.eta_clock);
+    const lo = pr.low_min, hi = pr.high_min;
+    sub.textContent = `in ${fmtDur(pr.eta_min)}` + (lo != null ? ` (range ${fmtDur(lo)} – ${hi == null ? "?" : fmtDur(hi)})` : "");
+  }
+  const names = {"newton-ambient": "Newton model · measured oven", "newton-fit": "Newton model · fitted oven", "linear": "Linear trend"};
+  let m = names[pr.model] || "";
+  if (pr.model === "newton-fit" && pr.ambient_est) m += ` ≈ ${fmt(toU(pr.ambient_est), 0)}°`;
+  q("model").textContent = m; q("model").style.display = m ? "" : "none";
+  draw(el.querySelector("canvas"), p);
+}
+
+// Ambient sensor paired with a food probe: same number on dual-sensor probes
+// (temperature_probe_2 ↔ temperature_ambient_2), else a device-wide one.
+function ambFor(s) {
+  const same = [...probes.values()].filter(o => o.summary.is_ambient && o.summary.device === s.device);
+  const n = s.key.split("_").pop();
+  if (/^\d+$/.test(n)) { const m = same.find(o => o.summary.key === `temperature_ambient_${n}`); if (m) return m; }
+  return same.find(o => !/^\d+$/.test(o.summary.key.split("_").pop()));
+}
+
+function draw(cv, p) {
+  const s = p.summary, h = p.history;
+  const dpr = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  cv.width = W * dpr; cv.height = H * dpr;
+  const g = cv.getContext("2d"); g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
+  if (h.length < 2) return;
+  const css = n => getComputedStyle(document.body).getPropertyValue(n).trim();
+  const amb = ambFor(s);
+  const pr = s.prediction;
+  // forecast curve
+  const proj = [];
+  const tEnd = h[h.length - 1].ts;
+  if (pr.eta_min && pr.status === "rising") {
+    const T = s.temp_c, n = 40;
+    for (let i = 1; i <= n; i++) {
+      const tm = pr.eta_min * i / n;
+      const y = pr.k_per_min && pr.ambient_est ? pr.ambient_est - (pr.ambient_est - T) * Math.exp(-pr.k_per_min * tm) : T + s.rate_c_per_min * tm;
+      proj.push([tEnd + tm * 60, y]);
+    }
+  }
+  const t0 = h[0].ts, t1 = Math.max(tEnd, proj.length ? proj[proj.length - 1][0] : tEnd);
+  let ys = h.map(d => d.raw).concat(proj.map(d => d[1]));
+  if (s.target_c != null) ys.push(s.target_c);
+  // include ambient only if it isn't far above the food range (keeps the chart readable)
+  const ambH = amb ? amb.history.filter(d => d.ts >= t0) : [];
+  let yMin = Math.min(...ys), yMax = Math.max(...ys);
+  const showAmb = ambH.length && Math.max(...ambH.map(d => d.filt)) < yMax + (yMax - yMin) * 0.6;
+  if (showAmb) { yMin = Math.min(yMin, ...ambH.map(d => d.filt)); yMax = Math.max(yMax, ...ambH.map(d => d.filt)); }
+  const pad = (yMax - yMin) * 0.08 || 1; yMin -= pad; yMax += pad;
+  const L = 44, R = 10, T = 8, B = 22;
+  const X = t => L + (t - t0) / Math.max(t1 - t0, 1) * (W - L - R);
+  const Y = c => T + (1 - (c - yMin) / (yMax - yMin)) * (H - T - B);
+  // grid
+  g.strokeStyle = css("--line"); g.fillStyle = css("--muted"); g.font = "11px -apple-system, system-ui"; g.lineWidth = 1;
+  const span = toU(yMax) - toU(yMin), step = [1, 2, 5, 10, 20, 25, 50, 100].find(s => span / s <= 6) || 100;
+  for (let v = Math.ceil(toU(yMin) / step) * step; v <= toU(yMax); v += step) {
+    const y = Y(fromU(v)); g.beginPath(); g.moveTo(L, y); g.lineTo(W - R, y); g.stroke();
+    g.textAlign = "right"; g.fillText(v + "°", L - 6, y + 4);
+  }
+  const tStepMin = [1, 2, 5, 10, 15, 30, 60, 120].find(m => (t1 - t0) / 60 / m <= 8) || 240;
+  g.textAlign = "center";
+  for (let t = Math.ceil(t0 / 60 / tStepMin) * tStepMin * 60; t <= t1; t += tStepMin * 60) g.fillText(fmtClock(t), X(t), H - 6);
+  const line = (pts, color, w, dash) => { g.strokeStyle = color; g.lineWidth = w; g.setLineDash(dash || []);
+    g.beginPath(); pts.forEach(([t, c], i) => i ? g.lineTo(X(t), Y(c)) : g.moveTo(X(t), Y(c))); g.stroke(); g.setLineDash([]); };
+  if (s.target_c != null) line([[t0, s.target_c], [t1, s.target_c]], css("--target"), 1.2, [6, 4]);
+  if (showAmb) line(ambH.map(d => [d.ts, d.filt]), css("--amb"), 1.5);
+  g.fillStyle = css("--raw");
+  for (const d of h) { g.beginPath(); g.arc(X(d.ts), Y(d.raw), 1.6, 0, 7); g.fill(); }
+  line(h.map(d => [d.ts, d.filt]), css("--filt"), 2.2);
+  if (proj.length) { g.globalAlpha = 0.55; line([[tEnd, s.temp_c], ...proj], css("--proj"), 2, [4, 4]); g.globalAlpha = 1; }
+}
+
+
+// ---------- data: shared ----------
+const $ = id => document.getElementById(id);
+const setStatus = t => { $("status").textContent = t; };
+let mode = "starting"; // "server" | "browser"
+
+function handle(m) {
+  if (m.type === "snapshot") {
+    probes.clear();
+    for (const s of m.probes) { const {history, ...rest} = s; probes.set(s.id, {summary: rest, history}); }
+    setStatus(m.status); rebuild();
+  } else if (m.type === "status") {
+    setStatus(m.status);
+  } else if (m.type === "update") {
+    let p = probes.get(m.probe.id), isNew = !p;
+    if (!p) { p = {summary: m.probe, history: []}; probes.set(m.probe.id, p); }
+    p.summary = m.probe;
+    if (m.point) p.history.push(m.point);
+    if (isNew) rebuild(); else render(m.probe.id);
+    if (m.probe.is_ambient) for (const o of probes.values()) if (!o.summary.is_ambient && o.summary.device === m.probe.device) render(o.summary.id);
+  }
+}
+
+function emptyText() {
+  if (mode === "server") return `Waiting for the thermometer…<span class="sub">Turn it on and close the Inkbird phone app (a probe can usually connect to only one app at a time).</span>`;
+  if (mode !== "browser") return "Starting…";
+  if (!navigator.bluetooth) return `This browser can't use Bluetooth.<span class="sub">Open this page in Chrome or Edge on a Mac, Windows PC or Android phone. On iPhone, use a Web Bluetooth browser such as Bluefy, or run the Python app and open its dashboard. You can still try the simulator.</span>`;
+  return `Click <b>Connect thermometer</b> and pick your INT-14-BW.<span class="sub">Take at least one probe out of the dock and close the Inkbird phone app first. Everything runs in this browser tab: keep it open while you cook.</span>`;
+}
+
+// ---------- data: Python server ----------
+function connectServer() {
+  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+  ws.onmessage = ev => handle(JSON.parse(ev.data));
+  ws.onclose = () => { setStatus("Disconnected, retrying…"); setTimeout(connectServer, 2000); };
+}
+
+// ---------- data: in-browser (Web Bluetooth) ----------
+const INTERVAL_S = +(params.get("interval") || 5);
+const STALE_AFTER_S = 45;
+const STORE_KEY = "cook-v1";
+let session, sources = [], sim = null, simTimer = null, tick = null, wakeLock = null;
+let store = null; // compact log of readings, for resuming after a reload
+
+function defaultTarget() {
+  const t = params.get("target");
+  if (t) return unit === "F" ? (+t - 32) * 5 / 9 : +t;
+  const saved = ls.get("defaultTargetC");
+  return saved ? +saved : null;
+}
+
+function newSession() {
+  session = new Session({defaultTargetC: defaultTarget()});
+  store = {v: 1, t0: session.t0, sensors: [], rows: [], settings: {}};
+  chimed = new Set();
+}
+
+function broadcast(r, track, pt) {
+  for (const p of session.probes.values())
+    if (p.device === r.device) handle({type: "update", probe: p.summary(), point: p === track ? pt : null});
+}
+
+function onReading(r, {persist = true} = {}) {
+  const [track, pt] = session.add(r);
+  broadcast(r, track, pt);
+  if (!persist || !store) return;
+  let si = store.sensors.findIndex(s => s.device === r.device && s.key === r.key);
+  if (si < 0) si = store.sensors.push({device: r.device, key: r.key, name: r.name, resolution: r.resolution}) - 1;
+  store.rows.push([Math.round((r.ts - store.t0) * 10) / 10, si, r.value_c]);
+}
+
+function status(s) { session.status = s; handle({type: "status", status: s}); }
+
+function saveStore() {
+  if (!store || sim) return;
+  for (const p of session.probes.values())
+    if (!p.is_ambient) store.settings[p.pid] = {target_c: p.target_c, ambient_fixed_c: p.ambient_fixed_c};
+  if (ls.ok && !ls.set(STORE_KEY, JSON.stringify(store)))
+    status("Couldn't save the cook in this browser (storage full). Download the CSV to keep it.");
+}
+
+function restoreStore() {
+  let saved;
+  try { saved = JSON.parse(ls.get(STORE_KEY) || "null"); } catch { saved = null; }
+  if (!saved || saved.v !== 1 || !saved.rows.length) return false;
+  const lastTs = saved.t0 + saved.rows[saved.rows.length - 1][0];
+  if (Date.now() / 1000 - lastTs > 12 * 3600) return false; // an old cook: start fresh
+  session = new Session({defaultTargetC: defaultTarget(), t0: saved.t0});
+  store = saved;
+  for (const [dt, si, v] of saved.rows) {
+    const s = saved.sensors[si];
+    session.add({...s, value_c: v, ts: saved.t0 + dt}, {predict: false});
+  }
+  for (const [pid, st] of Object.entries(saved.settings || {})) {
+    const p = session.probes.get(pid);
+    if (p) { p.target_c = st.target_c; p.ambient_fixed_c = st.ambient_fixed_c; }
+  }
+  session.repredict();
+  session.status = `Resumed the cook from ${fmtClock(saved.t0)}. Connect to keep recording.`;
+  chimed = new Set([...session.probes.values()].filter(p => p.prediction.status === "done").map(p => p.pid));
+  handle({type: "snapshot", ...session.snapshot()});
+  return true;
+}
+
+function startTicker() {
+  if (tick) return;
+  tick = setInterval(() => {
+    const now = Date.now() / 1000;
+    for (const src of sources)
+      for (const [key, e] of src.latest)
+        if (now - e.ts <= STALE_AFTER_S) onReading({device: src.label, key, name: e.name, value_c: e.value_c, ts: now, resolution: 0.1});
+  }, INTERVAL_S * 1000);
+}
+
+async function keepAwake() {
+  if (!("wakeLock" in navigator) || document.visibilityState !== "visible") return;
+  try { wakeLock = await navigator.wakeLock.request("screen"); } catch {}
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && (sources.length || sim)) keepAwake();
+  else saveStore();
+});
+window.addEventListener("pagehide", saveStore);
+setInterval(saveStore, 15000);
+
+function stopSim() {
+  if (!sim) return;
+  clearInterval(simTimer); sim = simTimer = null;
+  $("btnSim").textContent = "Simulator";
+  newSession(); handle({type: "snapshot", ...session.snapshot()});
+}
+
+function addSource(device) {
+  if (sources.some(s => s.device.id === device.id)) return;
+  stopSim();
+  const src = new Int14Web(device, status, {log: params.has("debug") ? console : {info() {}, warn: console.warn, debug() {}}});
+  sources.push(src);
+  src.run(INTERVAL_S);
+  startTicker(); keepAwake();
+}
+
+async function connectThermometer() {
+  try {
+    const device = await navigator.bluetooth.requestDevice({
+      filters: NAME_PREFIXES.map(namePrefix => ({namePrefix})),
+      optionalServices: [SERVICE],
+    });
+    addSource(device);
+  } catch (e) {
+    if (e.name !== "NotFoundError") status(`Couldn't connect: ${e.message}`); // NotFoundError = picker cancelled
+  }
+}
+
+// Chrome can remember a device the user picked before. Reconnect to it without the picker.
+async function reconnectRemembered() {
+  if (!navigator.bluetooth?.getDevices) return;
+  try {
+    for (const d of await navigator.bluetooth.getDevices())
+      if (NAME_PREFIXES.some(p => (d.name || "").toUpperCase().startsWith(p))) addSource(d);
+  } catch {}
+}
+
+function toggleSim() {
+  if (sim) return stopSim();
+  if (sources.length) return status("Disconnect the thermometer (reload the page) before using the simulator.");
+  newSession();
+  store = null; // simulated cooks aren't saved
+  if (session.default_target_c == null) session.default_target_c = (135 - 32) * 5 / 9;
+  sim = new Simulator({intervalS: INTERVAL_S});
+  const speed = +(params.get("speed") || 60);
+  handle({type: "snapshot", ...session.snapshot()});
+  status("Simulator running");
+  simTimer = setInterval(() => { for (const r of sim.next()) onReading(r, {persist: false}); }, INTERVAL_S * 1000 / speed);
+  $("btnSim").textContent = "Stop simulator";
+}
+
+function downloadCsv() {
+  const blob = new Blob([session.csv()], {type: "text/csv"});
+  const stamp = new Date(session.t0 * 1000).toISOString().slice(0, 16).replace(/[-:]/g, "").replace("T", "-");
+  const a = Object.assign(document.createElement("a"), {href: URL.createObjectURL(blob), download: `cook-${stamp}.csv`});
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+function newCook() {
+  if (session.probes.size && !confirm("Start a new cook? The current graph and forecast are cleared (download the CSV first to keep them).")) return;
+  ls.del(STORE_KEY);
+  stopSim();
+  newSession();
+  session.status = sources.length ? "New cook started" : "Ready";
+  handle({type: "snapshot", ...session.snapshot()});
+}
+
+function startBrowserMode() {
+  mode = "browser";
+  $("localControls").hidden = false;
+  const btn = $("btnConnect");
+  if (!navigator.bluetooth) { btn.disabled = true; btn.title = "Web Bluetooth isn't available in this browser"; }
+  btn.onclick = connectThermometer;
+  $("btnSim").onclick = toggleSim;
+  $("btnCsv").onclick = downloadCsv;
+  $("btnNew").onclick = newCook;
+  post = async body => {
+    const p = session.setProbe(body);
+    if (!p) return;
+    if (body.target_c != null) ls.set("defaultTargetC", String(body.target_c));
+    handle({type: "update", probe: p.summary(), point: null});
+    saveStore();
+  };
+  if (!restoreStore()) {
+    newSession();
+    session.status = navigator.bluetooth ? "Not connected" : "Bluetooth not available in this browser";
+    handle({type: "snapshot", ...session.snapshot()});
+  }
+  if (params.has("simulate")) toggleSim(); else reconnectRemembered();
+}
+
+// ---------- start ----------
+window.addEventListener("resize", () => probes.forEach((_, id) => render(id)));
+setUnit(unit);
+(async () => {
+  // Served by the Python app (it has /api/state)? Otherwise run everything here.
+  let server = false;
+  if (!true) try { // ?browser forces in-browser mode
+    const r = await fetch("api/state", {signal: AbortSignal.timeout(1500)});
+    server = r.ok && (r.headers.get("content-type") || "").includes("json");
+  } catch {}
+  if (server) {
+    mode = "server";
+    post = body => fetch("api/probe", {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify(body)});
+    connectServer();
+  } else startBrowserMode();
+})();
+</script>
+</body>
+</html>

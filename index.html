@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#15171a">
 <title>Cook Monitor</title>
 <style>
   :root {
@@ -50,7 +51,16 @@
   .btn:disabled { opacity: .45; cursor: default; }
   [hidden] { display: none !important; }
   header { flex-wrap: wrap; }
-  .empty .sub { display: block; margin-top: 8px; max-width: 560px; margin-inline: auto; }
+  .empty .sub { display: block; margin-top: 8px; max-width: 560px; margin-inline: auto; line-height: 1.7; }
+  .empty a { color: var(--filt); }
+  .empty code { color: var(--text); word-break: break-all; }
+  .empty .btn { font-size: 12px; padding: 2px 8px; }
+  .empty .steps { text-align: left; max-width: 420px; margin: 14px auto 0; padding-left: 22px; color: var(--muted);
+                  font-size: 14px; line-height: 1.6; display: grid; gap: 8px; }
+  .tip { margin: 14px 22px 0; padding: 10px 14px; border: 1px solid var(--line); border-left: 3px solid var(--filt);
+         border-radius: 8px; color: var(--muted); font-size: 13px; }
+  .tip b { color: var(--text); font-weight: 600; }
+  body { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
   canvas { width: 100%; height: 300px; display: block; margin-top: 16px; }
   .legend { display: flex; gap: 16px; font-size: 12px; color: var(--muted); margin-top: 6px; flex-wrap: wrap; }
   .legend i { display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
@@ -71,6 +81,9 @@
   </div>
   <div class="seg" id="unitSeg"><button data-u="F">°F</button><button data-u="C">°C</button></div>
 </header>
+<div class="tip" id="iosTip" hidden><b>On iPhone, keep this page open with the screen on.</b>
+  iOS pauses it when you switch apps or lock the phone, and readings stop until you come back; it reconnects by itself.
+  For a long cook set Settings → Display &amp; Brightness → Auto-Lock to Never, and keep the phone plugged in.</div>
 <main id="main"><div class="empty" id="empty">Starting…</div></main>
 
 <script type="module">
@@ -514,6 +527,7 @@ class Int14Web {
     this._queue = Promise.resolve();
     this._ack = null;
     this._unknown = new Set();
+    this._listeners = new Map(); // uuid -> {c, f}
     device.addEventListener("gattserverdisconnected", () => this._onDisconnect());
   }
 
@@ -546,9 +560,13 @@ class Int14Web {
     const c = this.chars[WRITE_UUID];
     if (!c) return false;
     return this._op(async () => {
-      try { await c.writeValueWithResponse(payload); return true; } catch {}
-      try { await c.writeValueWithoutResponse(payload); return true; }
-      catch (e) { this.log.warn(`INT-14 write failed: ${e}`); return false; }
+      // Newest API first; iPhone Web Bluetooth browsers (Bluefy) may only have writeValue.
+      let err;
+      for (const m of ["writeValueWithResponse", "writeValueWithoutResponse", "writeValue"]) {
+        if (typeof c[m] !== "function") continue;
+        try { await c[m](payload); return true; } catch (e) { err = e; }
+      }
+      this.log.warn(`INT-14 write failed: ${err}`); return false;
     });
   }
 
@@ -571,10 +589,16 @@ class Int14Web {
         const c = await service.getCharacteristic(uuid);
         this.chars[uuid] = c;
         if (c.properties.notify || c.properties.indicate) {
-          c.addEventListener("characteristicvaluechanged", e => {
+          // Some browsers hand back the same characteristic object after a
+          // reconnect: drop the old listener so each message is handled once.
+          const old = this._listeners.get(uuid);
+          old?.c.removeEventListener("characteristicvaluechanged", old.f);
+          const f = e => {
             const v = e.target.value;
             this._notify(uuid, new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)));
-          });
+          };
+          c.addEventListener("characteristicvaluechanged", f);
+          this._listeners.set(uuid, {c, f});
           await this._op(() => c.startNotifications());
         }
       } catch (e) { this.log.debug?.(`INT-14 ${uuid.slice(4, 8)} unavailable: ${e}`); }
@@ -620,6 +644,14 @@ class Int14Web {
     this._reconnecting = true;
     this.onStatus(`${this.label} disconnected, reconnecting…`);
     sleep(3000).then(() => this._connectWithRetry()).finally(() => { this._reconnecting = false; });
+  }
+
+  /** Called when the page comes back to the foreground. iOS pauses the page in
+   * the background, so the link may have dropped without an event. */
+  wake() {
+    if (this.stopped) return;
+    if (this.device.gatt.connected) this._readLive();
+    else this._onDisconnect();
   }
 
   stop() {
@@ -672,9 +704,33 @@ document.querySelectorAll("#unitSeg button").forEach(b => b.onclick = () => setU
 // In server mode this goes to the Python app; in browser mode to the local session.
 let post = async () => {};
 
+// iPhone (and iPad) browsers. All of them are WebKit; only apps like Bluefy add Web Bluetooth.
+const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const BLUEFY_URL = "https://apps.apple.com/app/id1492822055";
+
+// iOS only lets a page make sound after a tap, so create the audio context on
+// the first tap and reuse it for the done chime later.
+let audioCtx = null;
+function unlockAudio() {
+  try {
+    audioCtx ??= new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === "suspended") audioCtx.resume();
+    const b = audioCtx.createBufferSource(); b.buffer = audioCtx.createBuffer(1, 1, 22050);
+    b.connect(audioCtx.destination); b.start(0);
+  } catch {}
+}
+document.addEventListener("pointerdown", unlockAudio, {once: true});
+
+document.addEventListener("click", async e => {
+  const b = e.target.closest("[data-copy]"); if (!b) return;
+  try { await navigator.clipboard.writeText(b.dataset.copy); b.textContent = "Copied"; }
+  catch { prompt("Copy this link:", b.dataset.copy); }
+});
+
 function chime() {
   try {
-    const ctx = new AudioContext();
+    const ctx = audioCtx ?? (audioCtx = new (window.AudioContext || window.webkitAudioContext)());
+    ctx.resume?.();
     [0, 0.25, 0.5].forEach((t, i) => {
       const o = ctx.createOscillator(), g = ctx.createGain();
       o.frequency.value = [880, 1175, 1568][i]; o.connect(g); g.connect(ctx.destination);
@@ -885,6 +941,14 @@ function handle(m) {
 function emptyText() {
   if (mode === "server") return `Waiting for the thermometer…<span class="sub">Turn it on and close the Inkbird phone app (a probe can usually connect to only one app at a time).</span>`;
   if (mode !== "browser") return "Starting…";
+  if (!navigator.bluetooth && IOS) {
+    const url = esc(location.origin + location.pathname);
+    return `iPhone browsers can't use Bluetooth, but the free Bluefy app can.<ol class="steps">
+      <li>Install <a href="${BLUEFY_URL}" target="_blank" rel="noopener">Bluefy – Web BLE Browser</a> from the App Store.</li>
+      <li>Open this page in Bluefy:<br><code>${url}</code> <button class="btn" data-copy="${url}">Copy link</button></li>
+      <li>Tap <b>Connect thermometer</b> and allow Bluetooth.</li></ol>
+      <span class="sub">You can still try the simulator here.</span>`;
+  }
   if (!navigator.bluetooth) return `This browser can't use Bluetooth.<span class="sub">Open this page in Chrome or Edge on a Mac, Windows PC or Android phone. On iPhone, use a Web Bluetooth browser such as Bluefy, or run the Python app and open its dashboard. You can still try the simulator.</span>`;
   return `Click <b>Connect thermometer</b> and pick your INT-14-BW.<span class="sub">Take at least one probe out of the dock and close the Inkbird phone app first. Everything runs in this browser tab: keep it open while you cook.</span>`;
 }
@@ -978,8 +1042,10 @@ async function keepAwake() {
   try { wakeLock = await navigator.wakeLock.request("screen"); } catch {}
 }
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && (sources.length || sim)) keepAwake();
-  else saveStore();
+  if (document.visibilityState === "visible") {
+    if (sources.length || sim) keepAwake();
+    for (const src of sources) src.wake();
+  } else saveStore();
 });
 window.addEventListener("pagehide", saveStore);
 setInterval(saveStore, 15000);
@@ -1001,11 +1067,16 @@ function addSource(device) {
 }
 
 async function connectThermometer() {
+  unlockAudio();
+  const pick = opts => navigator.bluetooth.requestDevice({...opts, optionalServices: [SERVICE]});
   try {
-    const device = await navigator.bluetooth.requestDevice({
-      filters: NAME_PREFIXES.map(namePrefix => ({namePrefix})),
-      optionalServices: [SERVICE],
-    });
+    let device;
+    try { device = await pick({filters: NAME_PREFIXES.map(namePrefix => ({namePrefix}))}); }
+    catch (e) {
+      // Some Web Bluetooth browsers don't support name-prefix filters: list everything instead.
+      if (e.name !== "TypeError") throw e;
+      device = await pick({acceptAllDevices: true});
+    }
     addSource(device);
   } catch (e) {
     if (e.name !== "NotFoundError") status(`Couldn't connect: ${e.message}`); // NotFoundError = picker cancelled
@@ -1035,10 +1106,19 @@ function toggleSim() {
   $("btnSim").textContent = "Stop simulator";
 }
 
-function downloadCsv() {
+async function downloadCsv() {
   const blob = new Blob([session.csv()], {type: "text/csv"});
   const stamp = new Date(session.t0 * 1000).toISOString().slice(0, 16).replace(/[-:]/g, "").replace("T", "-");
-  const a = Object.assign(document.createElement("a"), {href: URL.createObjectURL(blob), download: `cook-${stamp}.csv`});
+  const name = `cook-${stamp}.csv`;
+  // iPhone: download links often do nothing inside in-app browsers; the share sheet can save to Files.
+  if (IOS && navigator.share) {
+    const file = new File([blob], name, {type: "text/csv"});
+    if (navigator.canShare?.({files: [file]})) {
+      try { await navigator.share({files: [file], title: name}); return; }
+      catch (e) { if (e.name === "AbortError") return; }
+    }
+  }
+  const a = Object.assign(document.createElement("a"), {href: URL.createObjectURL(blob), download: name});
   a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
@@ -1056,6 +1136,7 @@ function startBrowserMode() {
   $("localControls").hidden = false;
   const btn = $("btnConnect");
   if (!navigator.bluetooth) { btn.disabled = true; btn.title = "Web Bluetooth isn't available in this browser"; }
+  $("iosTip").hidden = !(IOS && navigator.bluetooth);
   btn.onclick = connectThermometer;
   $("btnSim").onclick = toggleSim;
   $("btnCsv").onclick = downloadCsv;

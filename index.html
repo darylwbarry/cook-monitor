@@ -33,8 +33,14 @@
   .eta { font-size: 34px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 6px; }
   .eta.done { color: var(--done); }
   .eta.stall { color: var(--warn); font-size: 24px; }
-  .pill { display: inline-block; font-size: 11px; padding: 2px 8px; border-radius: 99px; background: var(--line); color: var(--muted); margin-top: 6px; }
-  .controls { display: grid; gap: 10px; }
+  .head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 14px; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px 22px;
+           margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); }
+  .stat .v { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 2px; white-space: nowrap; }
+  .stat .v small { font-size: 12px; color: var(--muted); font-weight: 500; margin-left: 3px; }
+  .label .sym { text-transform: none; font-style: italic; letter-spacing: 0; font-size: 13px; }
+  .stat[title] .label { text-decoration: underline dotted; text-underline-offset: 3px; cursor: help; }
+  .controls { display: grid; gap: 10px; align-content: start; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   input[type=number] { width: 84px; background: var(--bg); color: var(--text); border: 1px solid var(--line);
                        border-radius: 7px; padding: 6px 8px; font: inherit; font-variant-numeric: tabular-nums; }
@@ -702,9 +708,10 @@ function makeCard(s) {
   el.className = "card"; el.id = "card-" + s.id;
   const opts = PRESETS.map(([n, f]) => `<option value="${f}">${esc(n)} · ${unit === "F" ? f : Math.round((f - 32) * 5 / 9)}°</option>`).join("");
   el.innerHTML = `
+    <div class="head"><span class="name">${esc(s.name)}</span><span class="dev">${esc(s.device)}</span></div>
     <div class="top">
       <div>
-        <div class="name">${esc(s.name)}</div><div class="dev">${esc(s.device)}</div>
+        <div class="label">Now</div>
         <div class="big" data-f="temp">–</div>
         <div class="sub" data-f="detail"></div>
       </div>
@@ -712,8 +719,6 @@ function makeCard(s) {
         <div class="label">Done at</div>
         <div class="eta" data-f="eta">–</div>
         <div class="sub" data-f="etasub"></div>
-        <div class="pill" data-f="model"></div>
-        <div class="sub fit" style="white-space:pre-line;margin-top:4px" data-f="fit" title="Fitted to dT/dt = k·(ambient − T). k is how fast heat gets in; 1/k is the time constant: each 1/k minutes closes about 63% of the remaining gap to ambient."></div>
       </div>
       <div class="controls">
         <div class="row"><span class="label" style="width:92px">Target</span>
@@ -724,6 +729,13 @@ function makeCard(s) {
           <button class="btn" data-f="clearamb">Auto</button></div>
         <div class="sub">Oven or bath temperature helps the forecast. Leave it on auto to use an ambient probe or a curve fit.</div>
       </div>
+    </div>
+    <div class="stats">
+      <div class="stat"><div class="label">Heating rate</div><div class="v" data-f="rate">–</div></div>
+      <div class="stat"><div class="label">Forecast model</div><div class="v" data-f="model">–</div></div>
+      <div class="stat" data-s="amb" title="The temperature the food is heading towards: measured by a sensor or typed in, or fitted from how the heating slows."><div class="label">Ambient</div><div class="v" data-f="ambest">–</div></div>
+      <div class="stat" data-s="k" title="Fitted heating constant in dT/dt = k·(ambient − T). Larger means heat gets in faster."><div class="label">Constant <i class="sym">k</i></div><div class="v" data-f="k">–</div></div>
+      <div class="stat" data-s="k" title="τ = 1/k. Every τ the food closes about 63% of its remaining gap to ambient."><div class="label">Time constant <i class="sym">τ</i></div><div class="v" data-f="tau">–</div></div>
     </div>
     <canvas></canvas>
     <div class="legend"><span><i style="background:var(--raw)"></i>Raw</span><span><i style="background:var(--filt)"></i>Kalman</span>
@@ -755,7 +767,9 @@ function render(id) {
   const pr = s.prediction;
   q("temp").innerHTML = `${fmt(toU(s.temp_c))}<small>°${unit}</small>`;
   const r = rateU(s.rate_c_per_min);
-  q("detail").textContent = `raw ${fmt(toU(s.last_raw))}° · ${r == null ? "–" : (r >= 0 ? "+" : "") + fmt(r * 60, 1)}°/hr ± ${fmt(rateU(s.rate_std) * 60, 1)}`;
+  q("detail").textContent = `raw ${fmt(toU(s.last_raw))}°`;
+  q("rate").innerHTML = r == null ? "–"
+    : `${(r >= 0 ? "+" : "") + fmt(r * 60, 1)}<small>°${unit}/hr ± ${fmt(rateU(s.rate_std) * 60, 1)}</small>`;
   const tIn = q("target"), aIn = q("ambient");
   if (document.activeElement !== tIn) tIn.value = s.target_c == null ? "" : Math.round(toU(s.target_c));
   if (document.activeElement !== aIn) aIn.value = s.ambient_fixed_c == null ? "" : Math.round(toU(s.ambient_fixed_c));
@@ -770,16 +784,17 @@ function render(id) {
   else {
     eta.textContent = fmtClock(s.eta_clock);
     const lo = pr.low_min, hi = pr.high_min;
-    sub.textContent = `in ${fmtDur(pr.eta_min)}` + (lo != null ? ` (range ${fmtDur(lo)} – ${hi == null ? "?" : fmtDur(hi)})` : "");
+    sub.textContent = `in ${fmtDur(pr.eta_min)}` + (lo != null ? ` · likely ${fmtDur(lo)} – ${hi == null ? "?" : fmtDur(hi)}` : "");
   }
-  const names = {"newton-ambient": "Newton model · measured oven", "newton-fit": "Newton model · fitted oven", "linear": "Linear trend"};
-  let m = names[pr.model] || "";
-  q("model").textContent = m; q("model").style.display = m ? "" : "none";
-  const fit = pr.k_per_min && pr.ambient_est != null && pr.model?.startsWith("newton")
-    ? `k ${fmt(pr.k_per_min, 4)}/min · τ ${fmtDur(1 / pr.k_per_min)}\n` +
-      `ambient ${fmt(toU(pr.ambient_est), 0)}°${unit} (${pr.model === "newton-fit" ? "fitted" : "measured"})`
-    : "";
-  q("fit").textContent = fit; q("fit").style.display = fit ? "" : "none";
+  const names = {"newton-ambient": "Newton's law", "newton-fit": "Newton's law", "linear": "Linear trend"};
+  q("model").textContent = names[pr.model] || "None yet";
+  const newton = pr.model?.startsWith("newton") && pr.k_per_min > 0 && pr.ambient_est != null;
+  for (const e of el.querySelectorAll("[data-s]")) e.hidden = !newton;
+  if (newton) {
+    q("ambest").innerHTML = `${fmt(toU(pr.ambient_est), 0)}<small>°${unit} ${pr.model === "newton-fit" ? "fitted" : "measured"}</small>`;
+    q("k").innerHTML = `${fmt(pr.k_per_min, 4)}<small>/min</small>`;
+    q("tau").textContent = fmtDur(1 / pr.k_per_min);
+  }
   draw(el.querySelector("canvas"), p);
 }
 
@@ -831,7 +846,7 @@ function draw(cv, p) {
     const y = Y(fromU(v)); g.beginPath(); g.moveTo(L, y); g.lineTo(W - R, y); g.stroke();
     g.textAlign = "right"; g.fillText(v + "°", L - 6, y + 4);
   }
-  const tStepMin = [1, 2, 5, 10, 15, 30, 60, 120].find(m => (t1 - t0) / 60 / m <= 8) || 240;
+  const tStepMin = [1, 2, 5, 10, 15, 30, 60, 120].find(m => (t1 - t0) / 60 / m <= Math.min(8, Math.max(2, Math.floor((W - L - R) / 64)))) || 240;
   g.textAlign = "center";
   for (let t = Math.ceil(t0 / 60 / tStepMin) * tStepMin * 60; t <= t1; t += tStepMin * 60) g.fillText(fmtClock(t), X(t), H - 6);
   const line = (pts, color, w, dash) => { g.strokeStyle = color; g.lineWidth = w; g.setLineDash(dash || []);

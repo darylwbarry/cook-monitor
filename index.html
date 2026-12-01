@@ -713,6 +713,7 @@ function makeCard(s) {
         <div class="eta" data-f="eta">–</div>
         <div class="sub" data-f="etasub"></div>
         <div class="pill" data-f="model"></div>
+        <div class="sub fit" style="white-space:pre-line;margin-top:4px" data-f="fit" title="Fitted to dT/dt = k·(ambient − T). k is how fast heat gets in; 1/k is the time constant: each 1/k minutes closes about 63% of the remaining gap to ambient."></div>
       </div>
       <div class="controls">
         <div class="row"><span class="label" style="width:92px">Target</span>
@@ -773,8 +774,12 @@ function render(id) {
   }
   const names = {"newton-ambient": "Newton model · measured oven", "newton-fit": "Newton model · fitted oven", "linear": "Linear trend"};
   let m = names[pr.model] || "";
-  if (pr.model === "newton-fit" && pr.ambient_est) m += ` ≈ ${fmt(toU(pr.ambient_est), 0)}°`;
   q("model").textContent = m; q("model").style.display = m ? "" : "none";
+  const fit = pr.k_per_min && pr.ambient_est != null && pr.model?.startsWith("newton")
+    ? `k ${fmt(pr.k_per_min, 4)}/min · τ ${fmtDur(1 / pr.k_per_min)}\n` +
+      `ambient ${fmt(toU(pr.ambient_est), 0)}°${unit} (${pr.model === "newton-fit" ? "fitted" : "measured"})`
+    : "";
+  q("fit").textContent = fit; q("fit").style.display = fit ? "" : "none";
   draw(el.querySelector("canvas"), p);
 }
 

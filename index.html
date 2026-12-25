@@ -64,6 +64,14 @@
   canvas { width: 100%; height: 300px; display: block; margin-top: 16px; }
   .legend { display: flex; gap: 16px; font-size: 12px; color: var(--muted); margin-top: 6px; flex-wrap: wrap; }
   .legend i { display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 5px; border-radius: 2px; }
+  canvas.short { height: 170px; }
+  .state { margin-left: auto; font-size: 12px; font-weight: 600; padding: 2px 10px; border-radius: 99px; background: var(--line); color: var(--muted); }
+  .state.on { background: var(--filt); color: #15171a; }
+  .state.bad { background: var(--warn); color: #15171a; }
+  .controls .label { width: 92px; }
+  .check { cursor: pointer; color: var(--muted); font-size: 13px; }
+  .note:empty { display: none; }
+  .sub.bad { color: var(--warn); }
   .ambients { display: flex; gap: 18px; flex-wrap: wrap; }
   .ambients .card { padding: 12px 16px; min-width: 180px; }
   .ambients .big { font-size: 30px; }
@@ -75,6 +83,7 @@
   <div id="status">Starting…</div>
   <div class="row" id="localControls" hidden>
     <button class="btn primary" id="btnConnect">Connect thermometer</button>
+    <button class="btn primary" id="btnCooker">Connect cooker</button>
     <button class="btn" id="btnSim">Simulator</button>
     <button class="btn" id="btnCsv">Download CSV</button>
     <button class="btn" id="btnNew">New cook</button>
@@ -173,7 +182,7 @@ function kBounds(k, kSe, rate, rateStd) {
 }
 
 /** Same contract as predict.predict: times (min), temps (°C), rates (°C/min). */
-function predict(times, temps, rates, rateStd, target, ambient = null) {
+function predict(times, temps, rates, rateStd, target, ambient = null, margin = 1) {
   const n = times.length;
   if (n === 0) return prediction({status: "waiting"});
   const temp = temps[n - 1], rate = rates[n - 1];
@@ -216,7 +225,7 @@ function predict(times, temps, rates, rateStd, target, ambient = null) {
   };
 
   // 1. Newton with a known ambient.
-  if (ambient != null && ambient > target + 1 && enough) {
+  if (ambient != null && ambient > target + margin && enough) {
     const d = [], r = [];
     for (let i = 0; i < m; i++) if (ambient - Tw[i] > 0.5) { d.push(ambient - Tw[i]); r.push(rw[i]); }
     if (d.length >= MIN_POINTS) {
@@ -262,6 +271,10 @@ function predict(times, temps, rates, rateStd, target, ambient = null) {
 
 // ---------------------------------------------------------------- session
 
+const WATER_KEY = "temperature_ambient_water"; // sous vide cooker's water
+// In a water bath food only approaches the water temperature, so a target at the
+// bath's own temperature counts as reached this close to it (°C).
+const BATH_GAP_C = 0.5;
 const isAmbientKey = key => key.includes("ambient");
 const round = (v, d) => { const f = 10 ** d; return Math.round(v * f) / f; };
 
@@ -272,6 +285,8 @@ class ProbeTrack {
     this.kf = new KalmanFilter({q: this.is_ambient ? 0.002 : 0.003});
     this.target_c = null;
     this.ambient_fixed_c = null;
+    this.in_bath = false; // the food is in the sous vide cooker's water
+    this.goal_c = null;   // what the forecast aims for
     this.ts = []; this.raw = []; this.filt = []; this.rate = []; this.tmin = [];
     this.prediction = prediction({status: "waiting"});
   }
@@ -286,13 +301,20 @@ class ProbeTrack {
   point(i) {
     return {ts: this.ts[i], raw: this.raw[i], filt: round(this.filt[i], 3), rate: round(this.rate[i], 4)};
   }
-  updatePrediction(ambientC) {
+  /** bathSetC is the running cooker's set temperature, for food in it. */
+  updatePrediction(ambientC, bathSetC = null) {
+    this.goal_c = this.target_c;
     if (this.is_ambient || this.target_c == null || !this.kf.ready) {
       this.prediction = prediction({status: "waiting"});
       return this.prediction;
     }
-    const amb = this.ambient_fixed_c != null ? this.ambient_fixed_c : ambientC;
-    this.prediction = predict(this.tmin, this.filt, this.rate, this.kf.rate_std, this.target_c, amb);
+    let amb = this.ambient_fixed_c != null ? this.ambient_fixed_c : ambientC, margin = 1;
+    if (this.in_bath && bathSetC != null) {
+      amb = Math.max(bathSetC, amb ?? bathSetC);
+      if (amb - BATH_GAP_C < this.target_c && this.target_c <= amb + BATH_GAP_C) this.goal_c = amb - BATH_GAP_C;
+      margin = BATH_GAP_C - 0.1;
+    }
+    this.prediction = predict(this.tmin, this.filt, this.rate, this.kf.rate_std, this.goal_c, amb, margin);
     return this.prediction;
   }
   summary() {
@@ -300,6 +322,7 @@ class ProbeTrack {
     return {
       id: this.pid, device: this.device, key: this.key, name: this.name, is_ambient: this.is_ambient,
       target_c: this.target_c, ambient_fixed_c: this.ambient_fixed_c,
+      in_bath: this.in_bath, goal_c: this.goal_c,
       temp_c: ready ? round(this.kf.temp, 2) : null,
       temp_std: ready ? round(this.kf.temp_std, 3) : null,
       rate_c_per_min: ready ? round(this.kf.rate, 4) : null,
@@ -316,10 +339,30 @@ class Session {
   constructor({defaultTargetC = null, t0 = Date.now() / 1000} = {}) {
     this.t0 = t0;
     this.probes = new Map();
+    this.cookers = new Map(); // sous vide cooker states by id
     this.default_target_c = defaultTargetC;
     this.status = "starting";
   }
+  /** The sous vide water temperature (latest one, if there are several). */
+  waterTrack() {
+    let best = null;
+    for (const p of this.probes.values())
+      if (p.key === WATER_KEY && p.ts.length && (!best || p.ts.at(-1) > best.ts.at(-1))) best = p;
+    return best;
+  }
+  /** Tracks whose numbers may change with a reading from this device and sensor. */
+  affected({device, key}) {
+    return [...this.probes.values()].filter(p => p.device === device || (p.in_bath && key === WATER_KEY));
+  }
+  repredictTrack(p) {
+    let bathSet = null;
+    const water = p.in_bath ? this.waterTrack() : null;
+    const cooker = water && this.cookers.get(water.device);
+    if (cooker?.status === "running") bathSet = cooker.target_c;
+    p.updatePrediction(this.ambientFor(p), bathSet);
+  }
   ambientTrackFor(track) {
+    if (track.in_bath) return this.waterTrack();
     const same = [...this.probes.values()].filter(p => p.is_ambient && p.device === track.device);
     const suffix = track.key.split("_").pop();
     if (/^\d+$/.test(suffix)) {
@@ -342,20 +385,19 @@ class Session {
       this.probes.set(pid, track);
     }
     const pt = track.add(r);
-    if (doPredict) this.repredict(r.device);
+    if (doPredict) for (const p of this.affected(r)) this.repredictTrack(p);
     return [track, pt];
   }
-  repredict(device = null) {
-    for (const p of this.probes.values())
-      if (device == null || p.device === device) p.updatePrediction(this.ambientFor(p));
-  }
-  setProbe({id, target_c = null, ambient_fixed_c = null, clear_ambient = false}) {
+  repredict() { for (const p of this.probes.values()) this.repredictTrack(p); }
+  /** A typed temperature, the bath, and auto are alternatives: choosing one clears the others. */
+  setProbe({id, target_c = null, ambient_fixed_c = null, clear_ambient = false, in_bath = null}) {
     const p = this.probes.get(id);
     if (!p) return null;
     if (target_c != null) p.target_c = target_c;
-    if (clear_ambient) p.ambient_fixed_c = null;
-    else if (ambient_fixed_c != null) p.ambient_fixed_c = ambient_fixed_c;
-    p.updatePrediction(this.ambientFor(p));
+    if (clear_ambient) { p.ambient_fixed_c = null; p.in_bath = false; }
+    else if (ambient_fixed_c != null) { p.ambient_fixed_c = ambient_fixed_c; p.in_bath = false; }
+    if (in_bath != null) { p.in_bath = in_bath; if (in_bath) p.ambient_fixed_c = null; }
+    this.repredictTrack(p);
     return p;
   }
   snapshot(withHistory = true) {
@@ -365,7 +407,7 @@ class Session {
       if (withHistory) s.history = p.ts.map((_, i) => p.point(i));
       probes.push(s);
     }
-    return {status: this.status, t0: this.t0, probes};
+    return {status: this.status, t0: this.t0, probes, cookers: [...this.cookers.values()]};
   }
   /** Same columns as the Python app's CSV log. */
   csv() {
@@ -422,7 +464,223 @@ class Simulator {
   }
 }
 
-return {KalmanFilter, prediction, predict, isAmbientKey, ProbeTrack, Session, Simulator};
+return {KalmanFilter, prediction, predict, WATER_KEY, isAmbientKey, ProbeTrack, Session, Simulator};
+})();
+const __anova = (() => {
+// Original Anova Precision Cooker (A2/A3) over Web Bluetooth.
+// Port of src/cooking/anova.py; see there for the protocol notes and sources.
+
+const ANOVA_SERVICE = 0xffe0;
+const ANOVA_PREFIXES = ["Anova", "anova", "ANOVA"];
+const WATER_KEY = "temperature_ambient_water";
+const CHAR = 0xffe1;
+const SETTLE_MS = 1000, REPLY_TIMEOUT_MS = 5000;
+const MIN_TARGET_C = 25, MAX_TARGET_C = 99, MAX_TIMER_MIN = 6000;
+const ALARMS = ["low water", "power loss", "heater error"];
+const STATUSES = new Set(["running", "stopped", "user change parameter", ...ALARMS]);
+const ACTIONS = new Set(["set_temp", "set_timer", "start", "stop", "clear_alarm"]);
+
+/** A command wasn't carried out; `message` is meant for the user. */
+class CommandRefused extends Error {}
+
+// ------------------------------------------------------------ pure protocol
+
+const replyComplete = (buf, chunkLen) => {
+  const last = buf[buf.length - 1];
+  return last === 13 || last === 0 || chunkLen < 20;
+};
+const clean = bytes => String.fromCharCode(...bytes.filter(b => b < 128)).replace(/^[ \r\n\0]+|[ \r\n\0]+$/g, "").toLowerCase();
+function parseNumber(reply) {
+  if (!/^[+-]?(\d+\.?\d*|\.\d+)$/.test(reply)) throw new Error(`expected a number, got "${reply}"`);
+  return parseFloat(reply);
+}
+function parseUnit(reply) {
+  if (reply !== "c" && reply !== "f") throw new Error(`expected a unit, got "${reply}"`);
+  return reply;
+}
+function parseStatus(reply) {
+  if (!STATUSES.has(reply)) throw new Error(`unexpected status "${reply}"`);
+  return reply;
+}
+function parseTimer(reply) {
+  const m = /^(\d+) (running|stopped)$/.exec(reply);
+  if (!m) throw new Error(`unexpected timer "${reply}"`);
+  return [+m[1], m[2] === "running"];
+}
+const toC = (v, unit) => unit === "f" ? (v - 32) * 5 / 9 : v;
+const fromC = (c, unit) => unit === "f" ? c * 9 / 5 + 32 : c;
+const round = (v, d) => { const f = 10 ** d; return Math.round(v * f) / f; };
+
+function checkCommand({action, target_c = null, timer_min = null}) {
+  if (!ACTIONS.has(action)) throw new CommandRefused(`Unknown action ${action}`);
+  if ((action === "set_temp" || action === "start") && !(target_c != null && target_c >= MIN_TARGET_C && target_c <= MAX_TARGET_C))
+    throw new CommandRefused("Set a temperature between 77 and 210 °F (25 and 99 °C).");
+  if ((action === "set_timer" || action === "start") && !(Number.isInteger(timer_min) && timer_min >= 0 && timer_min <= MAX_TIMER_MIN))
+    throw new CommandRefused(`Set a timer between 0 and ${MAX_TIMER_MIN} minutes.`);
+}
+
+// --------------------------------------------------------------- connection
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+class AnovaWeb {
+  constructor(device, onState, {log = console, settleMs = SETTLE_MS, replyMs = REPLY_TIMEOUT_MS, retryMs = 3000} = {}) {
+    Object.assign(this, {settleMs, replyMs, retryMs});
+    this.device = device; this.onState = onState; this.log = log;
+    this.label = `Anova ${device.id.slice(-4)}`;
+    this.latest = new Map(); // key -> {name, value_c, ts}
+    this.state = {id: this.label, connected: false, status: null, temp_c: null, target_c: null, timer_min: null, timer_running: false};
+    this.stopped = false;
+    this.char = null;
+    this._reply = null;
+    this._buf = [];
+    this._queue = Promise.resolve();
+    this._onNotify = e => {
+      const v = e.target.value;
+      this._receive(new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)));
+    };
+    device.addEventListener("gattserverdisconnected", () => {
+      this.char = null;
+      this._reply?.reject(new Error("disconnected"));
+      this._set({connected: false});
+    });
+  }
+
+  _set(changes) { this.state = {...this.state, ...changes}; this.onState(this.state); }
+
+  // One user command or poll at a time: replies don't say what they answer.
+  _exclusive(fn) {
+    const p = this._queue.then(fn, fn);
+    this._queue = p.catch(() => {});
+    return p;
+  }
+
+  _receive(chunk) {
+    if (!this._reply) return;
+    this._buf.push(...chunk);
+    if (!replyComplete(this._buf, chunk.length)) return;
+    const text = clean(this._buf);
+    this._buf = [];
+    if (text) this._reply.resolve(text); // a lone CR isn't an answer
+  }
+
+  async _send(command) {
+    const c = this.char;
+    if (!c || !this.device.gatt.connected) throw new Error("not connected");
+    this._buf = [];
+    let timer;
+    const reply = new Promise((resolve, reject) => {
+      this._reply = {resolve, reject};
+      timer = setTimeout(() => reject(new Error(`no reply to "${command}"`)), this.replyMs);
+    });
+    reply.catch(() => {}); // the write below may fail first
+    try {
+      const bytes = new TextEncoder().encode(command + "\r");
+      if (typeof c.writeValueWithoutResponse === "function") await c.writeValueWithoutResponse(bytes);
+      else await c.writeValue(bytes); // older API, e.g. Bluefy
+      const text = await reply;
+      this.log.debug?.(`Anova "${command}" -> "${text}"`);
+      return text;
+    } finally { clearTimeout(timer); this._reply = null; }
+  }
+
+  async _echo(command) {
+    const r = await this._send(command);
+    if (r !== command) throw new Error(`unexpected reply to "${command}": "${r}"`);
+  }
+
+  async _refresh() {
+    const status = parseStatus(await this._send("status"));
+    const unit = parseUnit(await this._send("read unit"));
+    const target = parseNumber(await this._send("read set temp"));
+    const temp = parseNumber(await this._send("read temp"));
+    const [timer_min, timer_running] = parseTimer(await this._send("read timer"));
+    const c = toC(temp, unit);
+    this.latest.set(WATER_KEY, {name: "Water", value_c: round(c, 3), ts: Date.now() / 1000});
+    this._set({connected: true, status, temp_c: round(c, 2), target_c: round(toC(target, unit), 2), timer_min, timer_running});
+  }
+
+  async _setTemp(targetC) {
+    const unit = parseUnit(await this._send("read unit"));
+    const want = fromC(targetC, unit).toFixed(1);
+    const got = parseNumber(await this._send(`set temp ${want}`));
+    if (got !== parseFloat(want)) throw new CommandRefused(`The cooker kept its target at ${got}°${unit.toUpperCase()}.`);
+  }
+  async _setTimer(minutes) {
+    const got = parseNumber(await this._send(`set timer ${minutes}`));
+    if (got !== minutes) throw new CommandRefused(`The cooker kept its timer at ${got} min.`);
+  }
+
+  /** Run one user command, then read back the real state. Never queued for
+   * later: with no connection it fails at once, so a heater can't start long
+   * after the button was pressed. */
+  async command(cmd) {
+    checkCommand(cmd);
+    if (!this.char || !this.state.connected) throw new CommandRefused("The cooker isn't connected.");
+    const {action, target_c, timer_min} = cmd;
+    return this._exclusive(async () => {
+      try {
+        if (action === "set_temp") await this._setTemp(target_c);
+        else if (action === "stop") await this._echo("stop");
+        else if (action === "clear_alarm") await this._echo("clear alarm");
+        else if (action === "set_timer") {
+          const running = parseStatus(await this._send("status")) === "running";
+          await this._setTimer(timer_min);
+          if (running) await this._echo(timer_min ? "start time" : "stop time");
+        } else { // start; also starts the timer that was just set
+          await this._setTemp(target_c);
+          await this._setTimer(timer_min);
+          await this._echo("start");
+        }
+        await this._refresh();
+      } catch (e) {
+        if (e instanceof CommandRefused) throw e;
+        this.log.warn(`Anova ${action}: ${e.message}`);
+        this._drop();
+        throw new CommandRefused("The cooker didn't confirm that. Check its display before relying on it.");
+      }
+    });
+  }
+
+  _drop() {
+    this.char?.removeEventListener("characteristicvaluechanged", this._onNotify);
+    this.char = null;
+    try { this.device.gatt.disconnect(); } catch {}
+    if (this.state.connected) this._set({connected: false});
+  }
+
+  async _connect() {
+    const server = await this.device.gatt.connect();
+    const service = await server.getPrimaryService(ANOVA_SERVICE);
+    const c = await service.getCharacteristic(CHAR);
+    c.addEventListener("characteristicvaluechanged", this._onNotify);
+    await c.startNotifications();
+    await sleep(this.settleMs); // commands sent sooner are dropped
+    this.char = c;
+  }
+
+  async run(intervalS) {
+    this._set({});
+    while (!this.stopped) {
+      try {
+        if (!this.char || !this.device.gatt.connected) await this._connect();
+        await this._exclusive(() => this._refresh());
+        await sleep(intervalS * 1000);
+      } catch (e) {
+        this.log.warn(`Anova: ${e.message} (retrying)`);
+        this._drop();
+        await sleep(this.retryMs);
+      }
+    }
+  }
+
+  wake() {} // run() notices a dropped link by itself on its next pass
+
+  /** Disconnect. The cooker itself carries on with whatever it's doing. */
+  stop() { this.stopped = true; this._drop(); }
+}
+
+return {ANOVA_SERVICE, ANOVA_PREFIXES, CommandRefused, replyComplete, clean, parseNumber, parseUnit, parseStatus, parseTimer, checkCommand, AnovaWeb};
 })();
 const __int14 = (() => {
 // INKBIRD INT-14-BW over Web Bluetooth. Browser port of int14.py (same
@@ -662,7 +920,8 @@ class Int14Web {
 
 return {SERVICE, LIVE_UUID, WRITE_UUID, STATE_UUID, NAME_PREFIXES, matches, buildAuthResponse, authChallenge, authAck, parseLive, parseAny, sensorName, Int14Web};
 })();
-const {Session, Simulator} = __engine;
+const {Session, Simulator, WATER_KEY} = __engine;
+const {AnovaWeb, ANOVA_PREFIXES, ANOVA_SERVICE} = __anova;
 const {Int14Web, NAME_PREFIXES, SERVICE} = __int14;
 const PRESETS = [ // USDA-style pull temps, °F
   ["Beef rare", 125], ["Beef med-rare", 135], ["Beef medium", 145], ["Pork chop/loin", 145],
@@ -683,6 +942,7 @@ const ls = (() => {
 })();
 let unit = ls.get("unit") || params.get("unit") || "F";
 const probes = new Map();   // id -> {summary, history:[]}
+const cookers = new Map();  // id -> sous vide cooker state
 let chimed = new Set();
 
 const toU = c => c == null ? null : unit === "F" ? c * 9 / 5 + 32 : c;
@@ -703,6 +963,7 @@ document.querySelectorAll("#unitSeg button").forEach(b => b.onclick = () => setU
 
 // In server mode this goes to the Python app; in browser mode to the local session.
 let post = async () => {};
+let cookerCommand = async () => {}; // throws an Error with a message for the user
 
 // iPhone (and iPad) browsers. All of them are WebKit; only apps like Bluefy add Web Bluetooth.
 const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
@@ -748,15 +1009,138 @@ function notifyDone(s) {
 function rebuild() {
   const main = document.getElementById("main");
   const food = [...probes.values()].filter(p => !p.summary.is_ambient);
-  const amb = [...probes.values()].filter(p => p.summary.is_ambient);
+  const amb = [...probes.values()].filter(p => p.summary.is_ambient && !cookers.has(p.summary.device));
   document.getElementById("empty")?.remove();
-  main.innerHTML = probes.size ? "" : `<div class="empty">${emptyText()}</div>`;
+  main.innerHTML = probes.size || cookers.size ? "" : `<div class="empty">${emptyText()}</div>`;
   if (amb.length) {
     const wrap = document.createElement("div"); wrap.className = "ambients"; wrap.id = "ambients";
     main.appendChild(wrap);
   }
+  for (const id of cookers.keys()) main.appendChild(makeCookerCard(id));
   for (const p of food) main.appendChild(makeCard(p.summary));
   for (const p of probes.values()) render(p.summary.id);
+  for (const id of cookers.keys()) renderCooker(id);
+}
+
+// ---------- sous vide cooker ----------
+const ALARM_TEXT = {
+  "low water": "Low water. Heating has stopped: top up the water, then clear the alarm.",
+  "power loss": "The cooker lost power during the cook. Check the food before restarting.",
+  "heater error": "The cooker reports a heater error.",
+};
+const cookerInputs = new Map(); // id -> {temp, timer} typed but not sent yet
+const cookerBusy = new Set();
+const cookerNote = new Map();   // id -> last command's problem
+
+function makeCookerCard(id) {
+  const el = document.createElement("div");
+  el.className = "card"; el.id = "cooker-" + id;
+  el.innerHTML = `
+    <div class="head"><span class="name">Sous vide</span><span class="dev">${esc(id)}</span><span class="state" data-f="state"></span></div>
+    <div class="top">
+      <div>
+        <div class="label">Water</div>
+        <div class="big" data-f="temp">–</div>
+        <div class="sub" data-f="set"></div>
+      </div>
+      <div>
+        <div class="label">Timer</div>
+        <div class="eta" data-f="timer">–</div>
+        <div class="sub" data-f="ready"></div>
+      </div>
+      <div class="controls">
+        <div class="row"><label class="label" for="ct-${esc(id)}">Set to</label>
+          <input type="number" step="0.5" id="ct-${esc(id)}" data-f="temp-in"><span>°${unit}</span>
+          <button class="btn" data-a="set_temp">Set</button></div>
+        <div class="row"><label class="label" for="cm-${esc(id)}">Timer</label>
+          <input type="number" step="1" min="0" id="cm-${esc(id)}" data-f="timer-in" placeholder="none"><span>min</span>
+          <button class="btn" data-a="set_timer">Set</button></div>
+        <div class="row"><button class="btn primary" data-a="start">Start heating</button>
+          <button class="btn" data-a="stop">Stop</button>
+          <button class="btn" data-a="clear_alarm">Clear alarm</button></div>
+        <div class="sub note" data-f="note" role="status"></div>
+      </div>
+    </div>
+    <canvas class="short"></canvas>`;
+  const typed = f => ({...cookerInputs.get(id), ...f});
+  el.querySelector("[data-f=temp-in]").oninput = e => cookerInputs.set(id, typed({temp: e.target.value}));
+  el.querySelector("[data-f=timer-in]").oninput = e => cookerInputs.set(id, typed({timer: e.target.value}));
+  el.querySelectorAll("[data-a]").forEach(b => b.onclick = () => runCooker(id, b.dataset.a));
+  return el;
+}
+
+async function runCooker(id, action) {
+  const el = document.getElementById("cooker-" + id), c = cookers.get(id);
+  if (!c || cookerBusy.has(id)) return;
+  const t = el.querySelector("[data-f=temp-in]").value, m = el.querySelector("[data-f=timer-in]").value;
+  const cmd = {id, action};
+  if (action === "set_temp" || action === "start") {
+    if (t === "") { cookerNote.set(id, "Enter a temperature first."); return renderCooker(id); }
+    cmd.target_c = fromU(+t);
+  }
+  if (action === "set_timer" || action === "start") cmd.timer_min = m === "" ? 0 : Math.round(+m);
+  if (action === "start" && !confirm(`Start heating to ${t}°${unit}${cmd.timer_min ? ` with a ${fmtDur(cmd.timer_min)} timer` : ", no timer"}?\n\nCheck that the cooker is clamped in the pot and the water is above its minimum line.`)) return;
+  if (action === "stop" && !confirm("Stop heating? This also resets the timer.")) return;
+  cookerBusy.add(id); cookerNote.delete(id); renderCooker(id);
+  try {
+    await cookerCommand(cmd);
+    const left = {...cookerInputs.get(id)};
+    if (cmd.target_c != null) delete left.temp;
+    if (cmd.timer_min != null) delete left.timer;
+    cookerInputs.set(id, left);
+  } catch (e) { cookerNote.set(id, e.message); }
+  cookerBusy.delete(id); renderCooker(id);
+}
+
+function renderCooker(id) {
+  const el = document.getElementById("cooker-" + id), c = cookers.get(id); if (!el || !c) return;
+  const q = f => el.querySelector(`[data-f=${f}]`);
+  const p = [...probes.values()].find(p => p.summary.device === id && p.summary.key === WATER_KEY);
+  const running = c.status === "running", alarm = ALARM_TEXT[c.status], busy = cookerBusy.has(id);
+  const st = q("state");
+  st.textContent = !c.connected ? (c.status ? "Reconnecting…" : "Connecting…") : alarm ? "Alarm" : running ? "Heating" : "Off";
+  st.className = "state" + (!c.connected ? "" : alarm ? " bad" : running ? " on" : "");
+  q("temp").innerHTML = `${fmt(toU(c.temp_c))}<small>°${unit}</small>`;
+  q("set").textContent = c.target_c == null ? "" : `set to ${fmt(toU(c.target_c))}°`;
+  q("timer").textContent = c.timer_running ? `${fmtDur(c.timer_min)} left` : "Off";
+  let ready = "";
+  if (!c.connected && c.status) ready = `Readings paused.${running ? " The cooker was heating and carries on by itself." : ""}`;
+  else if (alarm) ready = alarm;
+  else if (running && c.temp_c != null) {
+    const gap = c.target_c - c.temp_c, rate = p?.summary.rate_c_per_min;
+    if (Math.abs(gap) <= 0.5) ready = "Water is at temperature.";
+    else if (gap < 0) ready = "Water is above the set temperature and cooling.";
+    else ready = rate > 0.05 ? `Water ready in about ${fmtDur(gap / rate)} (${fmtClock(Date.now() / 1000 + gap / rate * 60)})` : "Heating the water…";
+  }
+  q("ready").textContent = ready;
+  q("ready").classList.toggle("bad", c.connected && !!alarm);
+  const typed = cookerInputs.get(id) || {};
+  const tIn = q("temp-in"), mIn = q("timer-in");
+  if (document.activeElement !== tIn) tIn.value = typed.temp ?? (c.target_c == null ? "" : +toU(c.target_c).toFixed(1));
+  if (document.activeElement !== mIn) mIn.value = typed.timer ?? "";
+  el.querySelectorAll("[data-a]").forEach(b => { b.disabled = busy || !c.connected; });
+  el.querySelector("[data-a=start]").hidden = running || !!alarm;
+  el.querySelector("[data-a=stop]").hidden = !running;
+  el.querySelector("[data-a=clear_alarm]").hidden = !alarm;
+  q("note").textContent = busy ? "Sending…" : cookerNote.get(id) || "";
+  q("note").classList.toggle("bad", !busy && cookerNote.has(id));
+  if (p) draw(el.querySelector("canvas"), {history: p.history, summary: {...p.summary, target_c: c.target_c}});
+}
+
+function onCooker(c) {
+  const prev = cookers.get(c.id);
+  cookers.set(c.id, c);
+  if (prev?.status && prev.status !== c.status && ALARM_TEXT[c.status]) {
+    chime();
+    if (window.Notification?.permission === "granted") new Notification("Sous vide alarm", {body: ALARM_TEXT[c.status]});
+  }
+  // The cooker keeps heating when its timer ends, so say that it ended.
+  if (prev?.timer_running && prev.timer_min <= 1 && c.connected && c.status === "running" && c.timer_min === 0) {
+    chime();
+    cookerNote.set(c.id, "Timer finished. The cooker is still heating.");
+    if (window.Notification?.permission === "granted") new Notification("Sous vide timer finished", {body: "The cooker is still heating."});
+  }
+  if (!prev) rebuild(); else renderCooker(c.id);
 }
 
 function makeCard(s) {
@@ -783,6 +1167,7 @@ function makeCard(s) {
         <div class="row"><span class="label" style="width:92px">Oven / bath</span>
           <input type="number" step="1" data-f="ambient" placeholder="auto"><span>°${unit}</span>
           <button class="btn" data-f="clearamb">Auto</button></div>
+        <label class="row check" data-f="bathrow" hidden><input type="checkbox" data-f="bath"> In the sous vide bath</label>
         <div class="sub">Oven or bath temperature helps the forecast. Leave it on auto to use an ambient probe or a curve fit.</div>
       </div>
     </div>
@@ -802,6 +1187,7 @@ function makeCard(s) {
   q("preset").onchange = e => { if (!e.target.value) return; const f = +e.target.value;
     post({id: s.id, target_c: (f - 32) * 5 / 9}); e.target.value = ""; chimed.delete(s.id); };
   q("ambient").onchange = e => e.target.value ? post({id: s.id, ambient_fixed_c: fromU(+e.target.value)}) : post({id: s.id, clear_ambient: true});
+  q("bath").onchange = e => { chimed.delete(s.id); post({id: s.id, in_bath: e.target.checked}); };
   q("clearamb").onclick = () => post({id: s.id, clear_ambient: true});
   if (window.Notification && Notification.permission === "default") el.addEventListener("click", () => Notification.requestPermission(), {once: true});
   return el;
@@ -810,6 +1196,7 @@ function makeCard(s) {
 function render(id) {
   const p = probes.get(id); if (!p) return;
   const s = p.summary;
+  if (s.is_ambient && cookers.has(s.device)) return renderCooker(s.device);
   if (s.is_ambient) {
     const wrap = document.getElementById("ambients"); if (!wrap) return rebuild();
     let el = document.getElementById("card-" + id);
@@ -829,10 +1216,12 @@ function render(id) {
   const tIn = q("target"), aIn = q("ambient");
   if (document.activeElement !== tIn) tIn.value = s.target_c == null ? "" : Math.round(toU(s.target_c));
   if (document.activeElement !== aIn) aIn.value = s.ambient_fixed_c == null ? "" : Math.round(toU(s.ambient_fixed_c));
+  q("bathrow").hidden = !s.in_bath && ![...probes.values()].some(o => o.summary.key === WATER_KEY);
+  q("bath").checked = !!s.in_bath;
   const eta = q("eta"), sub = q("etasub");
   eta.className = "eta";
   if (s.target_c == null) { eta.textContent = "Set a target"; sub.textContent = ""; }
-  else if (pr.status === "done") { eta.textContent = "Done"; eta.classList.add("done"); sub.textContent = `Reached ${fmt(toU(s.target_c), 0)}°`; notifyDone(s); }
+  else if (pr.status === "done") { eta.textContent = "Done"; eta.classList.add("done"); sub.textContent = s.goal_c < s.target_c ? "Within 1° of the water" : `Reached ${fmt(toU(s.target_c), 0)}°`; notifyDone(s); }
   else if (pr.status === "stalled") { eta.textContent = "Stalled"; eta.classList.add("stall");
     sub.textContent = "Holding steady, which is normal for big BBQ cuts. Wrapping speeds it up."; }
   else if (pr.status === "not_rising") { eta.textContent = "Not rising"; sub.textContent = "No forecast until the temperature climbs."; }
@@ -847,7 +1236,7 @@ function render(id) {
   const newton = pr.model?.startsWith("newton") && pr.k_per_min > 0 && pr.ambient_est != null;
   for (const e of el.querySelectorAll("[data-s]")) e.hidden = !newton;
   if (newton) {
-    q("ambest").innerHTML = `${fmt(toU(pr.ambient_est), 0)}<small>°${unit} ${pr.model === "newton-fit" ? "fitted" : "measured"}</small>`;
+    q("ambest").innerHTML = `${fmt(toU(pr.ambient_est), 0)}<small>°${unit} ${pr.model === "newton-fit" ? "fitted" : s.in_bath ? "water" : "measured"}</small>`;
     q("k").innerHTML = `${fmt(pr.k_per_min, 4)}<small>/min</small>`;
     q("tau").textContent = fmtDur(1 / pr.k_per_min);
   }
@@ -857,6 +1246,8 @@ function render(id) {
 // Ambient sensor paired with a food probe: same number on dual-sensor probes
 // (temperature_probe_2 ↔ temperature_ambient_2), else a device-wide one.
 function ambFor(s) {
+  if (s.is_ambient) return null;
+  if (s.in_bath) return [...probes.values()].find(o => o.summary.key === WATER_KEY);
   const same = [...probes.values()].filter(o => o.summary.is_ambient && o.summary.device === s.device);
   const n = s.key.split("_").pop();
   if (/^\d+$/.test(n)) { const m = same.find(o => o.summary.key === `temperature_ambient_${n}`); if (m) return m; }
@@ -923,11 +1314,14 @@ let mode = "starting"; // "server" | "browser"
 
 function handle(m) {
   if (m.type === "snapshot") {
-    probes.clear();
+    probes.clear(); cookers.clear();
+    for (const c of m.cookers || []) cookers.set(c.id, c);
     for (const s of m.probes) { const {history, ...rest} = s; probes.set(s.id, {summary: rest, history}); }
     setStatus(m.status); rebuild();
   } else if (m.type === "status") {
     setStatus(m.status);
+  } else if (m.type === "cooker") {
+    onCooker(m.cooker);
   } else if (m.type === "update") {
     let p = probes.get(m.probe.id), isNew = !p;
     if (!p) { p = {summary: m.probe, history: []}; probes.set(m.probe.id, p); }
@@ -939,7 +1333,7 @@ function handle(m) {
 }
 
 function emptyText() {
-  if (mode === "server") return `Waiting for the thermometer…<span class="sub">Turn it on and close the Inkbird phone app (a probe can usually connect to only one app at a time).</span>`;
+  if (mode === "server") return `Waiting for the thermometer…<span class="sub">Turn it on and close the Inkbird phone app (a probe can usually connect to only one app at a time). An Anova sous vide cooker appears here too once it's plugged in.</span>`;
   if (mode !== "browser") return "Starting…";
   if (!navigator.bluetooth && IOS) {
     const url = esc(location.origin + location.pathname);
@@ -950,7 +1344,7 @@ function emptyText() {
       <span class="sub">You can still try the simulator here.</span>`;
   }
   if (!navigator.bluetooth) return `This browser can't use Bluetooth.<span class="sub">Open this page in Chrome or Edge on a Mac, Windows PC or Android phone. On iPhone, use a Web Bluetooth browser such as Bluefy, or run the Python app and open its dashboard. You can still try the simulator.</span>`;
-  return `Click <b>Connect thermometer</b> and pick your INT-14-BW.<span class="sub">Take at least one probe out of the dock and close the Inkbird phone app first. Everything runs in this browser tab: keep it open while you cook.</span>`;
+  return `Click <b>Connect thermometer</b> for your INT-14-BW, or <b>Connect cooker</b> for an original Anova sous vide.<span class="sub">Take at least one probe out of the dock, and close the Inkbird and Anova phone apps first. Everything runs in this browser tab: keep it open while you cook.</span>`;
 }
 
 // ---------- data: Python server ----------
@@ -976,13 +1370,13 @@ function defaultTarget() {
 
 function newSession() {
   session = new Session({defaultTargetC: defaultTarget()});
+  for (const s of sources) if (s instanceof AnovaWeb) session.cookers.set(s.label, s.state);
   store = {v: 1, t0: session.t0, sensors: [], rows: [], settings: {}};
   chimed = new Set();
 }
 
 function broadcast(r, track, pt) {
-  for (const p of session.probes.values())
-    if (p.device === r.device) handle({type: "update", probe: p.summary(), point: p === track ? pt : null});
+  for (const p of session.affected(r)) handle({type: "update", probe: p.summary(), point: p === track ? pt : null});
 }
 
 function onReading(r, {persist = true} = {}) {
@@ -999,7 +1393,7 @@ function status(s) { session.status = s; handle({type: "status", status: s}); }
 function saveStore() {
   if (!store || sim) return;
   for (const p of session.probes.values())
-    if (!p.is_ambient) store.settings[p.pid] = {target_c: p.target_c, ambient_fixed_c: p.ambient_fixed_c};
+    if (!p.is_ambient) store.settings[p.pid] = {target_c: p.target_c, ambient_fixed_c: p.ambient_fixed_c, in_bath: p.in_bath};
   if (ls.ok && !ls.set(STORE_KEY, JSON.stringify(store)))
     status("Couldn't save the cook in this browser (storage full). Download the CSV to keep it.");
 }
@@ -1018,7 +1412,7 @@ function restoreStore() {
   }
   for (const [pid, st] of Object.entries(saved.settings || {})) {
     const p = session.probes.get(pid);
-    if (p) { p.target_c = st.target_c; p.ambient_fixed_c = st.ambient_fixed_c; }
+    if (p) { p.target_c = st.target_c; p.ambient_fixed_c = st.ambient_fixed_c; p.in_bath = !!st.in_bath; }
   }
   session.repredict();
   session.status = `Resumed the cook from ${fmtClock(saved.t0)}. Connect to keep recording.`;
@@ -1057,44 +1451,59 @@ function stopSim() {
   newSession(); handle({type: "snapshot", ...session.snapshot()});
 }
 
-function addSource(device) {
+const LOG = params.has("debug") ? console : {info() {}, warn: console.warn, debug() {}};
+const makeThermometer = d => new Int14Web(d, status, {log: LOG});
+const makeCooker = d => new AnovaWeb(d, c => {
+  const was = session.cookers.get(c.id)?.connected;
+  session.cookers.set(c.id, c); handle({type: "cooker", cooker: c});
+  // The header follows the thermometer when there is one; the cooker's card shows its own state.
+  if (c.connected !== !!was && !sources.some(s => s instanceof Int14Web)) status(c.connected ? "Cooker connected" : "Cooker disconnected");
+}, {log: LOG});
+
+function addSource(device, make = makeThermometer) {
   if (sources.some(s => s.device.id === device.id)) return;
   stopSim();
-  const src = new Int14Web(device, status, {log: params.has("debug") ? console : {info() {}, warn: console.warn, debug() {}}});
+  const src = make(device);
   sources.push(src);
   src.run(INTERVAL_S);
   startTicker(); keepAwake();
 }
 
-async function connectThermometer() {
+async function pickDevice(prefixes, service, make) {
   unlockAudio();
-  const pick = opts => navigator.bluetooth.requestDevice({...opts, optionalServices: [SERVICE]});
+  const pick = opts => navigator.bluetooth.requestDevice({...opts, optionalServices: [service]});
   try {
     let device;
-    try { device = await pick({filters: NAME_PREFIXES.map(namePrefix => ({namePrefix}))}); }
+    try { device = await pick({filters: prefixes.map(namePrefix => ({namePrefix}))}); }
     catch (e) {
       // Some Web Bluetooth browsers don't support name-prefix filters: list everything instead.
       if (e.name !== "TypeError") throw e;
       device = await pick({acceptAllDevices: true});
     }
-    addSource(device);
+    addSource(device, make);
   } catch (e) {
     if (e.name !== "NotFoundError") status(`Couldn't connect: ${e.message}`); // NotFoundError = picker cancelled
   }
 }
 
+const connectThermometer = () => pickDevice(NAME_PREFIXES, SERVICE, makeThermometer);
+const connectCooker = () => pickDevice(ANOVA_PREFIXES, ANOVA_SERVICE, makeCooker);
+
 // Chrome can remember a device the user picked before. Reconnect to it without the picker.
 async function reconnectRemembered() {
   if (!navigator.bluetooth?.getDevices) return;
   try {
-    for (const d of await navigator.bluetooth.getDevices())
-      if (NAME_PREFIXES.some(p => (d.name || "").toUpperCase().startsWith(p))) addSource(d);
+    for (const d of await navigator.bluetooth.getDevices()) {
+      const name = (d.name || "").toUpperCase();
+      if (NAME_PREFIXES.some(p => name.startsWith(p))) addSource(d);
+      else if (name.startsWith("ANOVA")) addSource(d, makeCooker);
+    }
   } catch {}
 }
 
 function toggleSim() {
   if (sim) return stopSim();
-  if (sources.length) return status("Disconnect the thermometer (reload the page) before using the simulator.");
+  if (sources.length) return status("Disconnect your devices (reload the page) before using the simulator.");
   newSession();
   store = null; // simulated cooks aren't saved
   if (session.default_target_c == null) session.default_target_c = (135 - 32) * 5 / 9;
@@ -1134,8 +1543,14 @@ function newCook() {
 function startBrowserMode() {
   mode = "browser";
   $("localControls").hidden = false;
-  const btn = $("btnConnect");
-  if (!navigator.bluetooth) { btn.disabled = true; btn.title = "Web Bluetooth isn't available in this browser"; }
+  const btn = $("btnConnect"), btnCooker = $("btnCooker");
+  if (!navigator.bluetooth) for (const b of [btn, btnCooker]) { b.disabled = true; b.title = "Web Bluetooth isn't available in this browser"; }
+  btnCooker.onclick = connectCooker;
+  cookerCommand = async ({id, ...cmd}) => {
+    const src = sources.find(s => s instanceof AnovaWeb && s.label === id);
+    if (!src) throw new Error("The cooker isn't connected.");
+    await src.command(cmd);
+  };
   $("iosTip").hidden = !(IOS && navigator.bluetooth);
   btn.onclick = connectThermometer;
   $("btnSim").onclick = toggleSim;
@@ -1169,6 +1584,12 @@ setUnit(unit);
   if (server) {
     mode = "server";
     post = body => fetch("api/probe", {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify(body)});
+    cookerCommand = async cmd => {
+      let r;
+      try { r = await (await fetch("api/cooker", {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify(cmd)})).json(); }
+      catch { throw new Error("No answer from the app. Check the cooker's display."); }
+      if (!r.ok) throw new Error(r.error || (typeof r.detail === "string" ? r.detail : "The app refused that command."));
+    };
     connectServer();
   } else startBrowserMode();
 })();
